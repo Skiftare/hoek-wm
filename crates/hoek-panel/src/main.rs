@@ -10,6 +10,8 @@ mod quick_actions;
 mod widget_renderer;
 #[cfg(any(windows, test))]
 mod widget_panel_bridge;
+#[cfg(test)]
+mod panel_geometry_properties;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
