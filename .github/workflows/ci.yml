@@ -21,6 +21,9 @@ jobs:
       - name: Build, test and package
         shell: pwsh
         run: ./scripts/package-windows.ps1
+      - name: Smoke-test silent setup and uninstall on clean runner
+        shell: pwsh
+        run: ./scripts/smoke-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: hoek-windows-x64

@@ -1,155 +1,453 @@
 //! OS callbacks enqueue bounded work; only the outer message pump touches layout state.
-use crate::{manager::Manager,platform as os};
-use std::{collections::HashMap,env,mem::{size_of,zeroed},os::windows::io::AsRawHandle,path::{Path,PathBuf},ptr::{null,null_mut},sync::atomic::{AtomicU32,AtomicUsize,Ordering}};
-use windows_sys::Win32::{
-    Foundation::*,System::{Console::*,LibraryLoader::GetModuleHandleW,Threading::{CreateMutexW,OpenProcess,WaitForSingleObject,WaitForInputIdle,PROCESS_SYNCHRONIZE}},
-    UI::{Accessibility::{HWINEVENTHOOK,SetWinEventHook,UnhookWinEvent},HiDpi::*,
-    Input::KeyboardAndMouse::{RegisterHotKey,UnregisterHotKey,MOD_NOREPEAT},WindowsAndMessaging::*},
+use crate::{manager::Manager, platform as os};
+use std::{
+    collections::HashMap,
+    env,
+    mem::{size_of, zeroed},
+    os::windows::io::AsRawHandle,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
-const WAKE:u32=WM_APP+21;const QUIT:u32=WM_APP+22;
-const SYNC:u32=1;const DISCOVER:u32=2;const FOCUS:u32=4;
-static CTRL:AtomicUsize=AtomicUsize::new(0);static DIRTY:AtomicU32=AtomicU32::new(0);
-static DRAG_END:AtomicUsize=AtomicUsize::new(0);static DRAGGING:AtomicUsize=AtomicUsize::new(0);
-fn signal(bits:u32){
-    let c=CTRL.load(Ordering::Acquire) as HWND;
-    if !c.is_null() && DIRTY.fetch_or(bits,Ordering::AcqRel)==0 {unsafe{PostMessageW(c,WAKE,0,0);}}
-}
-pub(crate) fn wake_reflow(){signal(SYNC);}
-unsafe extern "system" fn changed(_:HWINEVENTHOOK,event:u32,h:HWND,object:i32,child:i32,_:u32,_:u32){
-    if h.is_null(){return}
-    if event>=EVENT_OBJECT_CREATE && (object!=0 || child!=0){return}
-    if event==EVENT_OBJECT_DESTROY && DRAGGING.load(Ordering::Acquire)==h as usize{DRAGGING.store(0,Ordering::Release);}
-    if event!=EVENT_OBJECT_DESTROY && GetAncestor(h,GA_ROOT)!=h{return}
-    match event{
-        EVENT_SYSTEM_MOVESIZESTART=>{DRAGGING.store(h as usize,Ordering::Release);}
-        EVENT_SYSTEM_MOVESIZEEND=>{DRAGGING.store(0,Ordering::Release);DRAG_END.store(h as usize,Ordering::Release);signal(SYNC|DISCOVER);}
-        EVENT_SYSTEM_FOREGROUND=>signal(SYNC|FOCUS),
-        EVENT_OBJECT_SHOW|EVENT_OBJECT_UNCLOAKED|EVENT_SYSTEM_MINIMIZEEND=>signal(SYNC|DISCOVER),
-        EVENT_OBJECT_DESTROY|EVENT_OBJECT_HIDE|EVENT_OBJECT_CLOAKED|EVENT_SYSTEM_MINIMIZESTART=>signal(SYNC),
-        EVENT_OBJECT_LOCATIONCHANGE if GetForegroundWindow()==h && DRAGGING.load(Ordering::Acquire)==0=>signal(SYNC),
-        _=>{}
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{
+        Console::*,
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    },
+    UI::{
+        Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+        HiDpi::*,
+        Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT},
+        WindowsAndMessaging::*,
+    },
+};
+const WAKE: u32 = WM_APP + 21;
+const QUIT: u32 = WM_APP + 22;
+const SYNC: u32 = 1;
+const DISCOVER: u32 = 2;
+const FOCUS: u32 = 4;
+static CTRL: AtomicUsize = AtomicUsize::new(0);
+static DIRTY: AtomicU32 = AtomicU32::new(0);
+static DRAG_END: AtomicUsize = AtomicUsize::new(0);
+static DRAGGING: AtomicUsize = AtomicUsize::new(0);
+fn signal(bits: u32) {
+    let c = CTRL.load(Ordering::Acquire) as HWND;
+    if !c.is_null() && DIRTY.fetch_or(bits, Ordering::AcqRel) == 0 {
+        unsafe {
+            PostMessageW(c, WAKE, 0, 0);
+        }
     }
 }
-unsafe extern "system" fn ctrl_handler(kind:u32)->BOOL{
-    if kind!=CTRL_C_EVENT && kind!=CTRL_BREAK_EVENT{return 0}
-    let c=CTRL.load(Ordering::Acquire) as HWND;if c.is_null(){return 0}PostMessageW(c,QUIT,0,0)
+pub(crate) fn wake_reflow() {
+    signal(SYNC);
 }
-unsafe extern "system" fn wndproc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
+unsafe extern "system" fn changed(
+    _: HWINEVENTHOOK,
+    event: u32,
+    h: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if h.is_null() {
+        return;
+    }
+    if event >= EVENT_OBJECT_CREATE && (object != 0 || child != 0) {
+        return;
+    }
+    if event == EVENT_OBJECT_DESTROY && DRAGGING.load(Ordering::Acquire) == h as usize {
+        DRAGGING.store(0, Ordering::Release);
+    }
+    if event != EVENT_OBJECT_DESTROY && GetAncestor(h, GA_ROOT) != h {
+        return;
+    }
+    match event {
+        EVENT_SYSTEM_MOVESIZESTART => {
+            DRAGGING.store(h as usize, Ordering::Release);
+        }
+        EVENT_SYSTEM_MOVESIZEEND => {
+            DRAGGING.store(0, Ordering::Release);
+            DRAG_END.store(h as usize, Ordering::Release);
+            signal(SYNC | DISCOVER);
+        }
+        EVENT_SYSTEM_FOREGROUND => signal(SYNC | FOCUS),
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
+            signal(SYNC | DISCOVER)
+        }
+        EVENT_OBJECT_DESTROY
+        | EVENT_OBJECT_HIDE
+        | EVENT_OBJECT_CLOAKED
+        | EVENT_SYSTEM_MINIMIZESTART => signal(SYNC),
+        EVENT_OBJECT_LOCATIONCHANGE
+            if GetForegroundWindow() == h && DRAGGING.load(Ordering::Acquire) == 0 =>
+        {
+            signal(SYNC)
+        }
+        _ => {}
+    }
+}
+unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
+    if kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT {
+        return 0;
+    }
+    let c = CTRL.load(Ordering::Acquire) as HWND;
+    if c.is_null() {
+        return 0;
+    }
+    PostMessageW(c, QUIT, 0, 0)
+}
+unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_DISPLAYCHANGE|WM_SETTINGCHANGE|WM_DPICHANGED=>{signal(SYNC|DISCOVER);0}
-        WM_CLOSE=>{PostMessageW(h,QUIT,0,0);0}
-        WM_QUERYENDSESSION=>1,
-        WM_ENDSESSION if w!=0=>{PostMessageW(h,QUIT,0,0);0}
-        _=>DefWindowProcW(h,msg,w,l),
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            signal(SYNC | DISCOVER);
+            0
+        }
+        WM_CLOSE => {
+            PostMessageW(h, QUIT, 0, 0);
+            0
+        }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION if w != 0 => {
+            PostMessageW(h, QUIT, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(h, msg, w, l),
     }
 }
-struct Controller{handle:HWND,mutex:HANDLE,hooks:Vec<HWINEVENTHOOK>,keys:Vec<i32>}
-impl Controller{
-    fn new()->Result<Option<Self>,String>{unsafe{
-        let mutex=CreateMutexW(null(),0,os::wide("Local\\Hoek.WindowManager.v1").as_ptr());let err=GetLastError();
-        if mutex.is_null(){return Err(format!("cannot create instance mutex (Win32 {err})"))}
-        if err==ERROR_ALREADY_EXISTS{CloseHandle(mutex);return Ok(None)}
-        let mut c=Self{handle:null_mut(),mutex,hooks:Vec::new(),keys:Vec::new()};
-        let instance=GetModuleHandleW(null());let class=os::wide("HoekControllerWindow");
-        let mut wc:WNDCLASSEXW=zeroed();wc.cbSize=size_of::<WNDCLASSEXW>() as u32;
-        wc.lpfnWndProc=Some(wndproc);wc.hInstance=instance;wc.lpszClassName=class.as_ptr();
-        if RegisterClassExW(&wc)==0{return Err(format!("cannot register controller: {}",std::io::Error::last_os_error()))}
-        c.handle=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,class.as_ptr(),os::wide("Hoek controller").as_ptr(),
-            WS_POPUP,0,0,0,0,null_mut(),null_mut(),instance,null());
-        if c.handle.is_null(){return Err(format!("cannot create controller: {}",std::io::Error::last_os_error()))}
-        CTRL.store(c.handle as usize,Ordering::Release);SetConsoleCtrlHandler(Some(ctrl_handler),1);Ok(Some(c))
-    }}
-    fn listen(&mut self)->Result<(),String>{unsafe{
-        for(lo,hi)in[
-            (EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND),(EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZEEND),
-            (EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND),(EVENT_OBJECT_DESTROY,EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_CLOAKED,EVENT_OBJECT_UNCLOAKED),(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE),
-        ]{let h=SetWinEventHook(lo,hi,null_mut(),Some(changed),0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
-          if h.is_null(){return Err(format!("WinEvent registration {lo:#x}: {}",std::io::Error::last_os_error()))}self.hooks.push(h);}
-        Ok(())
-    }}
+struct Controller {
+    handle: HWND,
+    mutex: HANDLE,
+    hooks: Vec<HWINEVENTHOOK>,
+    keys: Vec<i32>,
 }
-impl Drop for Controller{fn drop(&mut self){unsafe{
-    CTRL.store(0,Ordering::Release);SetConsoleCtrlHandler(Some(ctrl_handler),0);
-    for &h in &self.hooks{UnhookWinEvent(h);}for &i in &self.keys{UnregisterHotKey(self.handle,i);}
-    if !self.handle.is_null(){KillTimer(self.handle,1);KillTimer(self.handle,2);RemovePropW(self.handle,os::wide("Hoek.ActiveWorkspace").as_ptr());DestroyWindow(self.handle);}
-    if !self.mutex.is_null(){CloseHandle(self.mutex);}
-}}}
-fn publish(h:HWND,msg:u32,last:&mut u8,n:u8){
-    if *last==n{return}
-    unsafe{if SetPropW(h,os::wide("Hoek.ActiveWorkspace").as_ptr(),n as usize as HANDLE)!=0 {
-        if msg!=0{PostMessageW(HWND_BROADCAST,msg,n as usize,0);}*last=n;
-    }}
-}
-struct OwnedPanel(std::process::Child);
-impl Drop for OwnedPanel{fn drop(&mut self){
-    if self.0.try_wait().ok().flatten().is_some(){return}
-    unsafe{
-        let child=self.0.as_raw_handle() as HANDLE;WaitForInputIdle(child,1100);
-        let h=FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null());
-        if !h.is_null() && os::pid(h as usize)==self.0.id(){PostMessageW(h,WM_CLOSE,0,0);WaitForSingleObject(child,1100);}
-    }
-}}
-fn launch_panel(path:Option<&Path>)->Result<Option<OwnedPanel>,String>{
-    let active=unsafe{FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null())};
-    if !active.is_null(){return Ok(None)}
-    let mut cmd=std::process::Command::new(env::current_exe().map_err(|e|e.to_string())?.with_file_name("hoek-panel.exe"));
-    if let Some(path)=path{cmd.arg("--config").arg(path);}
-    cmd.spawn().map(|c|Some(OwnedPanel(c))).map_err(|e|format!("Cannot launch the session panel: {e}"))
-}
-fn quit_existing()->Result<(),String>{unsafe{
-    let h=os::find_controller();if h.is_null(){return Err("not running".into())}
-    let proc=OpenProcess(PROCESS_SYNCHRONIZE,0,os::pid(h as usize));
-    if proc.is_null(){return Err(format!("cannot wait for this instance: {}",std::io::Error::last_os_error()))}
-    let sent=PostMessageW(h,QUIT,0,0)!=0;let exited=sent && WaitForSingleObject(proc,7000)==WAIT_OBJECT_0;
-    CloseHandle(proc);if exited{Ok(())}else{Err("quit failed or the session did not finish in seven seconds".into())}
-}}
-pub fn run(with_panel:bool)->Result<(),String>{
-    let mut args=env::args_os().skip(1);let mut path:Option<PathBuf>=None;
-    while let Some(a)=args.next(){
-        if a=="--help" || a=="-h"{println!("Hoek [--config FILE] | --quit\nUse the configured quit hotkey or --quit to restore windows.");return Ok(())}
-        if a=="--quit"{return quit_existing()}
-        if a=="--config"{path=Some(PathBuf::from(args.next().ok_or("--config requires a file")?));}
-        else{return Err(format!("unknown argument: {}",a.to_string_lossy()))}
-    }
-    let cfg=hoek_config::load(path.as_deref()).map_err(|e|e.to_string())?;
-    let bindings=cfg.bindings().map_err(|e|e.to_string())?;
-    unsafe{if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)==0{SetProcessDPIAware();}}
-    let Some(mut control)=Controller::new()? else{return if with_panel{Ok(())}else{Err("already running (use --quit to stop)".into())}};
-    let mut keys=HashMap::new();
-    for(i,b)in bindings.iter().enumerate(){let id=i as i32+1;
-        if unsafe{RegisterHotKey(control.handle,id,b.modifiers|MOD_NOREPEAT,b.vk)}==0 {
-            let why=std::io::Error::last_os_error();if b.action=="quit"{return Err(format!("quit hotkey unavailable ({why}); no windows were touched"))}
-            eprintln!("hoek-wm: hotkey '{}' unavailable: {why}",b.action);
-        }else{control.keys.push(id);keys.insert(id,b.action.clone());}
-    }
-    if !keys.values().any(|a|a=="quit"){return Err("a registered quit hotkey is required".into())}
-    control.listen()?;let panel_enabled=with_panel && cfg.panel.enabled;let mut mgr=Manager::new(cfg,path.clone());
-    let ws=unsafe{RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr())};
-    let mut published=0;let mut timer=false;let mut ack_armed=false;
-    mgr.reconcile(true,true,None);let _owned_panel=if panel_enabled{launch_panel(path.as_deref())?}else{None};
-    publish(control.handle,ws,&mut published,mgr.workspace());
-    unsafe{let mut msg:MSG=zeroed();loop{
-        // Bounded 140ms acknowledgements only while OS commands remain unconfirmed.
-        // Steady state blocks in GetMessage: no persistent sampling timer.
-        if !ack_armed && mgr.needs_ack() && DRAGGING.load(Ordering::Acquire)==0{ack_armed=SetTimer(control.handle,2,140,None)!=0;}
-        let res=GetMessageW(&mut msg,null_mut(),0,0);if res==-1{return Err(format!("GetMessageW: {}",std::io::Error::last_os_error()))}if res==0{break}
-        if msg.hwnd==control.handle{
-            if msg.message==QUIT{break}
-            if msg.message==WM_HOTKEY{if let Some(action)=keys.get(&(msg.wParam as i32)){if action=="quit"{break}mgr.action(action);publish(control.handle,ws,&mut published,mgr.workspace());}continue}
-            if msg.message==WM_TIMER && msg.wParam==2{
-                KillTimer(control.handle,2);ack_armed=false;
-                if DRAGGING.load(Ordering::Acquire)==0{mgr.reconcile(false,false,None);publish(control.handle,ws,&mut published,mgr.workspace());}continue
+impl Controller {
+    fn new() -> Result<Option<Self>, String> {
+        unsafe {
+            let mutex = CreateMutexW(null(), 0, os::wide("Local\\Hoek.WindowManager.v1").as_ptr());
+            let err = GetLastError();
+            if mutex.is_null() {
+                return Err(format!("cannot create instance mutex (Win32 {err})"));
             }
-            if msg.message==WAKE{if !timer{timer=SetTimer(control.handle,1,25,None)!=0;}if timer{continue}}
-            if msg.message==WAKE || (msg.message==WM_TIMER && msg.wParam==1){
-                if timer{KillTimer(control.handle,1);timer=false;}
-                let flags=DIRTY.swap(0,Ordering::AcqRel);let drag=DRAG_END.swap(0,Ordering::AcqRel);
-                if flags!=0 && DRAGGING.load(Ordering::Acquire)==0{mgr.reconcile(flags & DISCOVER!=0,flags & FOCUS!=0,(drag!=0).then_some(drag));publish(control.handle,ws,&mut published,mgr.workspace());}
-                continue
+            if err == ERROR_ALREADY_EXISTS {
+                CloseHandle(mutex);
+                return Ok(None);
+            }
+            let mut c = Self {
+                handle: null_mut(),
+                mutex,
+                hooks: Vec::new(),
+                keys: Vec::new(),
+            };
+            let instance = GetModuleHandleW(null());
+            let class = os::wide("HoekControllerWindow");
+            let mut wc: WNDCLASSEXW = zeroed();
+            wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = instance;
+            wc.lpszClassName = class.as_ptr();
+            if RegisterClassExW(&wc) == 0 {
+                return Err(format!(
+                    "cannot register controller: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            c.handle = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                os::wide("Hoek controller").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            if c.handle.is_null() {
+                return Err(format!(
+                    "cannot create controller: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            CTRL.store(c.handle as usize, Ordering::Release);
+            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+            Ok(Some(c))
+        }
+    }
+    fn listen(&mut self) -> Result<(), String> {
+        unsafe {
+            for (lo, hi) in [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            ] {
+                let h = SetWinEventHook(
+                    lo,
+                    hi,
+                    null_mut(),
+                    Some(changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if h.is_null() {
+                    return Err(format!(
+                        "WinEvent registration {lo:#x}: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                self.hooks.push(h);
+            }
+            Ok(())
+        }
+    }
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        unsafe {
+            CTRL.store(0, Ordering::Release);
+            SetConsoleCtrlHandler(Some(ctrl_handler), 0);
+            for &h in &self.hooks {
+                UnhookWinEvent(h);
+            }
+            for &i in &self.keys {
+                UnregisterHotKey(self.handle, i);
+            }
+            if !self.handle.is_null() {
+                KillTimer(self.handle, 1);
+                KillTimer(self.handle, 2);
+                RemovePropW(self.handle, os::wide("Hoek.ActiveWorkspace").as_ptr());
+                DestroyWindow(self.handle);
+            }
+            if !self.mutex.is_null() {
+                CloseHandle(self.mutex);
             }
         }
-        TranslateMessage(&msg);DispatchMessageW(&msg);
-    }}
+    }
+}
+fn publish(h: HWND, msg: u32, last: &mut u8, n: u8) {
+    if *last == n {
+        return;
+    }
+    unsafe {
+        if SetPropW(
+            h,
+            os::wide("Hoek.ActiveWorkspace").as_ptr(),
+            n as usize as HANDLE,
+        ) != 0
+        {
+            if msg != 0 {
+                PostMessageW(HWND_BROADCAST, msg, n as usize, 0);
+            }
+            *last = n;
+        }
+    }
+}
+struct OwnedPanel(std::process::Child);
+impl Drop for OwnedPanel {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        unsafe {
+            let child = self.0.as_raw_handle() as HANDLE;
+            // May be asked to quit during panel startup. Bounded and only during shutdown.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < until {
+                if WaitForSingleObject(child, 25) == WAIT_OBJECT_0 {
+                    break;
+                }
+                let h = FindWindowW(os::wide("HoekPanelWindow").as_ptr(), null());
+                if !h.is_null() && os::pid(h as usize) == self.0.id() {
+                    PostMessageW(h, WM_CLOSE, 0, 0);
+                    WaitForSingleObject(child, 1000);
+                    break;
+                }
+            }
+        }
+    }
+}
+fn launch_panel(path: Option<&Path>) -> Result<Option<OwnedPanel>, String> {
+    let active = unsafe { FindWindowW(os::wide("HoekPanelWindow").as_ptr(), null()) };
+    if !active.is_null() {
+        return Ok(None);
+    }
+    let mut cmd = std::process::Command::new(
+        env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("hoek-panel.exe"),
+    );
+    if let Some(path) = path {
+        cmd.arg("--config").arg(path);
+    }
+    cmd.spawn()
+        .map(|c| Some(OwnedPanel(c)))
+        .map_err(|e| format!("Cannot launch the session panel: {e}"))
+}
+fn quit_existing() -> Result<(), String> {
+    unsafe {
+        let h = os::find_controller();
+        if h.is_null() {
+            return Err("not running".into());
+        }
+        let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, os::pid(h as usize));
+        if proc.is_null() {
+            return Err(format!(
+                "cannot wait for this instance: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let sent = PostMessageW(h, QUIT, 0, 0) != 0;
+        let exited = sent && WaitForSingleObject(proc, 7000) == WAIT_OBJECT_0;
+        CloseHandle(proc);
+        if exited {
+            Ok(())
+        } else {
+            Err("quit failed or the session did not finish in seven seconds".into())
+        }
+    }
+}
+pub fn run(with_panel: bool) -> Result<(), String> {
+    let mut args = env::args_os().skip(1);
+    let mut path: Option<PathBuf> = None;
+    while let Some(a) = args.next() {
+        if a == "--help" || a == "-h" {
+            println!("Hoek [--config FILE] | --quit\nUse the configured quit hotkey or --quit to restore windows.");
+            return Ok(());
+        }
+        if a == "--quit" {
+            return quit_existing();
+        }
+        if a == "--config" {
+            path = Some(PathBuf::from(
+                args.next().ok_or("--config requires a file")?,
+            ));
+        } else {
+            return Err(format!("unknown argument: {}", a.to_string_lossy()));
+        }
+    }
+    let cfg = hoek_config::load(path.as_deref()).map_err(|e| e.to_string())?;
+    let bindings = cfg.bindings().map_err(|e| e.to_string())?;
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            SetProcessDPIAware();
+        }
+    }
+    let Some(mut control) = Controller::new()? else {
+        return if with_panel {
+            Ok(())
+        } else {
+            Err("already running (use --quit to stop)".into())
+        };
+    };
+    let mut keys = HashMap::new();
+    for (i, b) in bindings.iter().enumerate() {
+        let id = i as i32 + 1;
+        if unsafe { RegisterHotKey(control.handle, id, b.modifiers | MOD_NOREPEAT, b.vk) } == 0 {
+            let why = std::io::Error::last_os_error();
+            if b.action == "quit" {
+                return Err(format!(
+                    "quit hotkey unavailable ({why}); no windows were touched"
+                ));
+            }
+            eprintln!("hoek-wm: hotkey '{}' unavailable: {why}", b.action);
+        } else {
+            control.keys.push(id);
+            keys.insert(id, b.action.clone());
+        }
+    }
+    if !keys.values().any(|a| a == "quit") {
+        return Err("a registered quit hotkey is required".into());
+    }
+    control.listen()?;
+    let panel_enabled = with_panel && cfg.panel.enabled;
+    let mut mgr = Manager::new(cfg, path.clone());
+    let ws = unsafe { RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr()) };
+    let mut published = 0;
+    let mut timer = false;
+    let mut ack_armed = false;
+    mgr.reconcile(true, true, None);
+    let _owned_panel = if panel_enabled {
+        launch_panel(path.as_deref())?
+    } else {
+        None
+    };
+    publish(control.handle, ws, &mut published, mgr.workspace());
+    unsafe {
+        let mut msg: MSG = zeroed();
+        loop {
+            // Bounded 140ms acknowledgements only while OS commands remain unconfirmed.
+            // Steady state blocks in GetMessage: no persistent sampling timer.
+            if !ack_armed && mgr.needs_ack() && DRAGGING.load(Ordering::Acquire) == 0 {
+                ack_armed = SetTimer(control.handle, 2, 140, None) != 0;
+            }
+            let res = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if res == -1 {
+                return Err(format!("GetMessageW: {}", std::io::Error::last_os_error()));
+            }
+            if res == 0 {
+                break;
+            }
+            if msg.hwnd == control.handle {
+                if msg.message == QUIT {
+                    break;
+                }
+                if msg.message == WM_HOTKEY {
+                    if let Some(action) = keys.get(&(msg.wParam as i32)) {
+                        if action == "quit" {
+                            break;
+                        }
+                        mgr.action(action);
+                        publish(control.handle, ws, &mut published, mgr.workspace());
+                    }
+                    continue;
+                }
+                if msg.message == WM_TIMER && msg.wParam == 2 {
+                    KillTimer(control.handle, 2);
+                    ack_armed = false;
+                    if DRAGGING.load(Ordering::Acquire) == 0 {
+                        mgr.reconcile(false, false, None);
+                        publish(control.handle, ws, &mut published, mgr.workspace());
+                    }
+                    continue;
+                }
+                if msg.message == WAKE {
+                    if !timer {
+                        timer = SetTimer(control.handle, 1, 25, None) != 0;
+                    }
+                    if timer {
+                        continue;
+                    }
+                }
+                if msg.message == WAKE || (msg.message == WM_TIMER && msg.wParam == 1) {
+                    if timer {
+                        KillTimer(control.handle, 1);
+                        timer = false;
+                    }
+                    let flags = DIRTY.swap(0, Ordering::AcqRel);
+                    let drag = DRAG_END.swap(0, Ordering::AcqRel);
+                    if flags != 0 && DRAGGING.load(Ordering::Acquire) == 0 {
+                        mgr.reconcile(
+                            flags & DISCOVER != 0,
+                            flags & FOCUS != 0,
+                            (drag != 0).then_some(drag),
+                        );
+                        publish(control.handle, ws, &mut published, mgr.workspace());
+                    }
+                    continue;
+                }
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
     Ok(())
 }

@@ -5,6 +5,7 @@ RequestExecutionLevel user
 !include "WinVer.nsh"
 !include "x64.nsh"
 !include "Sections.nsh"
+!include "WordFunc.nsh"
 Name "Hoek ${VERSION}"
 OutFile "${OUT}"
 InstallDir "$LOCALAPPDATA\Programs\Hoek"
@@ -134,6 +135,14 @@ Function .onInit
  ${EndIf}
  SetShellVarContext current
  SetRegView 64
+ ReadRegStr $0 HKCU "${UNKEY}" "DisplayVersion"
+ ${If} $0 != ""
+   ${VersionCompare} "$0" "${VERSION}" $1
+   ${If} $1 == 1
+     MessageBox MB_OK|MB_ICONSTOP "A newer Hoek is installed. This setup will not downgrade it." /SD IDOK
+     Abort
+   ${EndIf}
+ ${EndIf}
  ${If} ${FileExists} "$SMSTARTUP\Hoek.lnk"
    !insertmacro SelectSection ${Startup}
  ${EndIf}

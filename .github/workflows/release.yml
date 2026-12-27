@@ -52,6 +52,9 @@ jobs:
         env:
           HOEK_UPDATE_PUBLIC_KEY_HEX: ${{ vars.HOEK_UPDATE_PUBLIC_KEY_HEX }}
         run: ./scripts/package-windows.ps1
+      - name: Smoke-test installer
+        shell: pwsh
+        run: ./scripts/smoke-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: hoek-private-release-assets
@@ -61,6 +64,7 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
   publish:
+    environment: hoek-release
     needs: [verify, build]
     runs-on: ubuntu-latest
     permissions:
