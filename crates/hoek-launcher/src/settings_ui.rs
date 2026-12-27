@@ -267,7 +267,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         control(h,S_SCALE_LABEL,"STATIC","Launcher text (%)",0)?;
         let scale=control(h,S_SCALE,"EDIT",&settings.launcher_text_scale_percent.to_string(),
             WS_TABSTOP|WS_BORDER|ES_NUMBER as u32)?;
-        SendMessageW(scale,EM_SETLIMITTEXT,3,0);
+        SendMessageW(scale,0x00c5,3,0); // EM_SETLIMITTEXT (EDIT control limit)
         control(h,S_KEY_LABEL,"STATIC","Keyboard profile",0)?;
         control(h,S_KEY,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         let theme_label=if editor.has_appearance_overrides(){"Theme base (overrides kept)"}else{"Appearance theme"};
