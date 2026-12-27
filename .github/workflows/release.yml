@@ -80,6 +80,22 @@ jobs:
       - name: Verify payload hashes
         working-directory: dist
         run: sha256sum --strict -c SHA256SUMS.txt
+      - name: Require independent security review of these exact release files
+        working-directory: dist
+        env:
+          REVIEWED_SHA256: ${{ vars.HOEK_REVIEWED_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          setup=$(sha256sum Hoek-Setup.exe | cut -d' ' -f1)
+          zip=$(sha256sum hoek-windows-x64.zip | cut -d' ' -f1)
+          if [[ "$REVIEWED_SHA256" != "$setup:$zip" ]]; then
+            echo "Release blocked: independent security review is missing for these exact artifacts."
+            echo "Expected Setup SHA-256: $setup"
+            echo "Expected portable ZIP SHA-256: $zip"
+            echo "Record the approved hashes in protected environment hoek-release only after review."
+            exit 1
+          fi
       - name: Sign stable update metadata when keys are configured
         if: needs.verify.outputs.preview == 'false'
         env:

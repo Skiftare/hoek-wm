@@ -24,11 +24,4 @@ jobs:
       - name: Smoke-test silent setup and uninstall on clean runner
         shell: pwsh
         run: ./scripts/smoke-installer.ps1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hoek-windows-x64
-          path: |
-            dist/Hoek-Setup.exe
-            dist/hoek-windows-x64.zip
-            dist/SHA256SUMS.txt
-          if-no-files-found: error
+      # Do not publish executable artifacts from routine CI while the security incident is open.

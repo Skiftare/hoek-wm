@@ -93,6 +93,12 @@ Section "Hoek (required)" Main
  File "RELEASES.md"
  File "COMPATIBILITY.md"
  !cd ".."
+ SetOutPath "$INSTDIR\wallpapers"
+ !cd "wallpapers"
+ File "graphite.jpg"
+ File "amber.jpg"
+ File "monolith.jpg"
+ !cd ".."
 !ifdef SIGNED_FEED
  ; Trust bootstrap only. Never overwrite an existing user trust anchor.
  SetOutPath "$LOCALAPPDATA\Hoek"
@@ -183,6 +189,10 @@ Section "Uninstall"
  Delete "$INSTDIR\docs\RELEASES.md"
  Delete "$INSTDIR\docs\COMPATIBILITY.md"
  RMDir "$INSTDIR\docs"
+ Delete "$INSTDIR\wallpapers\graphite.jpg"
+ Delete "$INSTDIR\wallpapers\amber.jpg"
+ Delete "$INSTDIR\wallpapers\monolith.jpg"
+ RMDir "$INSTDIR\wallpapers"
  Delete "$INSTDIR\Uninstall.exe"
  RMDir "$INSTDIR"
  Goto UnDone

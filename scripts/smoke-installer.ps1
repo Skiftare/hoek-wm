@@ -16,6 +16,9 @@ try {
     foreach ($exe in 'hoek-session','hoek-wm','hoek-panel','hoek-launcher','hoek-update','Uninstall') {
         if (-not (Test-Path -LiteralPath (Join-Path $dir "$exe.exe"))) { throw "Missing $exe.exe" }
     }
+    foreach ($wallpaper in 'graphite.jpg','amber.jpg','monolith.jpg') {
+        if (-not (Test-Path -LiteralPath (Join-Path $dir "wallpapers/$wallpaper"))) { throw "Missing bundled wallpaper: $wallpaper" }
+    }
     if ((Get-ItemProperty $reg).InstallLocation -ne $dir) { throw 'Wrong per-user registration' }
     # NSIS should reuse a previously selected /D directory when updater invokes a new installer with no /D.
     $repeat = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru

@@ -21,6 +21,9 @@ def main():
             if data[pe:pe+6]!=b'PE\0\0d\x86': raise ValueError(f'{exe} is not x86-64 PE')
             shutil.copyfile(exe,stage/exe.name)
         (stage/'docs').mkdir()
+        (stage/'wallpapers').mkdir()
+        for name in ('graphite.jpg','amber.jpg','monolith.jpg'):
+            shutil.copyfile(ROOT/'wallpapers'/name,stage/'wallpapers'/name)
         for rel in ['ARCHITECTURE.md','docs/VALIDATION.md','docs/RELEASES.md','docs/COMPATIBILITY.md']:
             shutil.copyfile(ROOT/rel,stage/rel)
         readme=(ROOT/'README.md').read_text(encoding='utf-8')
