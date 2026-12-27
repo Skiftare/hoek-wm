@@ -6,6 +6,8 @@ mod settings_ui;
 mod hotkeys_ui;
 #[path = "overview_entry.rs"]
 mod overview_entry;
+#[path = "layout_width_ui.rs"]
+mod layout_width_ui;
 use std::{
     env, ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -41,6 +43,7 @@ const ID_HINT:i32=212;
 const ID_SETTINGS:i32=213;
 const ID_HOTKEYS:i32=214;
 const ID_OVERVIEW:i32=215;
+const ID_WIDTHS:i32=216;
 const NO_CONSOLE:u32=0x08000000; // CREATE_NO_WINDOW
 
 fn wide(s:impl AsRef<OsStr>)->Vec<u16>{
@@ -420,7 +423,7 @@ unsafe fn layout(h:HWND){
     };
     move_row(&[ID_STATUS],y,dip(80,dpi));y+=dip(84,dpi);
     move_row(&[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER],y,button);y+=button+gap;
-    move_row(&[ID_SETTINGS,ID_HOTKEYS,ID_CONFIG],y,button);y+=button+gap;
+    move_row(&[ID_SETTINGS,ID_HOTKEYS,ID_WIDTHS,ID_CONFIG],y,button);y+=button+gap;
     move_row(&[ID_OVERVIEW,ID_DOCS,ID_REFRESH],y,button);y+=button+gap;
     let update_h=dip(48,dpi);
     move_row(&[ID_UPDATE_STATUS],y,update_h);y+=update_h;
@@ -438,7 +441,7 @@ unsafe fn font(h:HWND)->Font{
         CreateFontIndirectW(&metrics.lfMessageFont)
     }else{null_mut()};
     let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
-    for id in ID_STATUS..=ID_OVERVIEW{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    for id in ID_STATUS..=ID_WIDTHS{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
     Font(f)
 }
 unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -495,6 +498,7 @@ unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState)
     enable(h,ID_SETTINGS,!update.busy && !pending);
     enable(h,ID_HOTKEYS,!update.busy && !pending);
     enable(h,ID_OVERVIEW,!update.busy && !pending);
+    enable(h,ID_WIDTHS,!update.busy && !pending);
     enable(h,ID_CHECK,free && update.trusted);
     // Maintenance coordinator is not integrated; no install action exists.
     enable(h,ID_INSTALL,false);
@@ -545,7 +549,7 @@ pub fn run()->Result<(),String>{
         if !high_contrast(){DwmSetWindowAttribute(h,20,(&square as *const i32).cast(),4);}
         control(h,ID_STATUS,"STATIC","Hoek",0)?;
         for (id,label) in [(ID_ACTIVATE,"Activate"),(ID_DEACTIVATE,"Deactivate"),(ID_RECOVER,"Recover"),
-            (ID_SETTINGS,"Settings…"),(ID_HOTKEYS,"Hotkeys…"),(ID_CONFIG,"Open config"),
+            (ID_SETTINGS,"Settings…"),(ID_HOTKEYS,"Hotkeys…"),(ID_WIDTHS,"Widths…"),(ID_CONFIG,"Open config"),
             (ID_OVERVIEW,"Overview…"),(ID_DOCS,"Read guide"),(ID_REFRESH,"Refresh")]{
             control(h,id,"BUTTON",label,WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         }
@@ -565,7 +569,7 @@ pub fn run()->Result<(),String>{
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);
         SetFocus(GetDlgItem(h,if valid && session_status(&exe)==Status::Inactive{ID_ACTIVATE}else{ID_CONFIG}));
         if SetTimer(h,1,700,None)==0{return Err("Cannot monitor Hoek session status".into());}
-        let tabs=[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER,ID_SETTINGS,ID_HOTKEYS,ID_CONFIG,ID_OVERVIEW,ID_DOCS,ID_REFRESH,ID_CHECK,ID_INSTALL,ID_GUIDE];
+        let tabs=[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER,ID_SETTINGS,ID_HOTKEYS,ID_WIDTHS,ID_CONFIG,ID_OVERVIEW,ID_DOCS,ID_REFRESH,ID_CHECK,ID_INSTALL,ID_GUIDE];
         let mut last_active=matches!(session_status(&exe),Status::Active{..});
         let mut msg:MSG=std::mem::zeroed();
         loop{
@@ -663,6 +667,21 @@ pub fn run()->Result<(),String>{
                                 let (ok,text)=read_guide(explicit.as_deref(),&exe);valid=ok;
                                 SetWindowTextW(hotkeys,wide(text).as_ptr());
                                 set_text(h,ID_HINT,"Hotkeys saved for the next activation. The active session's bindings have not changed.");
+                            }
+                            Ok(false)=>{},
+                            Err(e)=>set_text(h,ID_HINT,&e),
+                        }
+                    }
+                    ID_WIDTHS if pending.is_none() && !update.busy=>{
+                        // This future UI is integrated only alongside the
+                        // manager's effective layout-preset consumption.
+                        // Typed preview/Apply writes next-session preferences;
+                        // there is no live reflow, process restart or hidden edit.
+                        match layout_width_ui::run(h,&theme,explicit.as_deref()){
+                            Ok(true)=>{
+                                let (ok,text)=read_guide(explicit.as_deref(),&exe);valid=ok;
+                                SetWindowTextW(hotkeys,wide(text).as_ptr());
+                                set_text(h,ID_HINT,"Default width saved for the next activation. Current windows and fixed widths are unchanged.");
                             }
                             Ok(false)=>{},
                             Err(e)=>set_text(h,ID_HINT,&e),
