@@ -3,6 +3,11 @@ name = "hoek-update"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+# Prototype branch only: no updater executable built by this package.
+autobins = false
+
+[lib]
+path = "../../prototypes/standalone/manifest_v2.rs"
 [dependencies]
 ed25519-dalek = "2"
 sha2 = "0.10"

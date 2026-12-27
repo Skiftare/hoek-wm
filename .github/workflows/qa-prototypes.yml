@@ -27,11 +27,14 @@ jobs:
           set -euo pipefail
           temp_dir="$(mktemp -d)"
           trap 'rm -rf -- "$temp_dir"' EXIT
-          for name in maintenance_policy module_manifest protocol_model wire_frame; do
+          for name in module_manifest protocol_model wire_frame; do
             echo "Testing standalone $name"
             rustup run 1.100.1 rustc --edition=2021 --test "prototypes/standalone/$name.rs" -o "$temp_dir/$name-tests"
             "$temp_dir/$name-tests"
           done
+          echo "Testing maintenance policy and pure journal model together"
+          rustup run 1.100.1 rustc --edition=2021 --test prototypes/standalone/maintenance_harness.rs -o "$temp_dir/maintenance-tests"
+          "$temp_dir/maintenance-tests"
           echo "Testing overview model and view together"
           rustup run 1.100.1 rustc --edition=2021 --test prototypes/standalone/overview_harness.rs -o "$temp_dir/overview-tests"
           "$temp_dir/overview-tests"
@@ -42,5 +45,32 @@ jobs:
           set -euo pipefail
           python3 --version
           python3 -B -m unittest -v test_inventory.py
-      # No cargo dependency fetch, Windows installer, native desktop action,
-      # credentials, publishing or upload-artifact step.
+      - name: Test only schema-2 manifest validation with existing dependency lock
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/hoek-schema2-qa
+        run: |
+          set -euo pipefail
+          # Prototype-only lib target points to the pure parser. Autobins are disabled.
+          rustup run 1.100.1 cargo test -p hoek-update --lib --locked
+      # No application executable, native desktop action, installer or artifact upload.
+  maintenance-windows-compile:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+      - name: Compile/link maintenance test harness only; never execute on this runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
+          $target = Join-Path $env:RUNNER_TEMP 'hoek-maintenance-tests.exe'
+          rustup run 1.100.1-x86_64-pc-windows-msvc rustc --edition=2021 --test prototypes/standalone/maintenance_harness.rs -o $target
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $target -PathType Leaf)) { throw 'MSVC maintenance compile failed' }
+          Write-Host 'MSVC test harness compiled and linked; not executed. Native ignored lab tests remain unrun.'
+

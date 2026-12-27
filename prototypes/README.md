@@ -11,22 +11,33 @@ v4.2.2 (pinned commit
 [11bd71901bbe5b1630ceea73d27597364c9af683](https://github.com/actions/checkout/commit/11bd71901bbe5b1630ceea73d27597364c9af683)),
 with credentials persistence and submodules disabled. The Rust compiler is
 pinned to 1.100.1, the previously verified 0.1.6 QA toolchain version.
-Each named standalone test target is compiled with `rustc --edition=2021 --test`
-in a temporary output directory and its pure test binary is executed.
+On Linux each named standalone test target is compiled with `rustc --edition=2021 --test`
+in a temporary directory, and its pure test binary is executed. The maintenance
+harness exercises the policy and journal record model on Linux; the Windows
+runner only compiles and links the same test target, without executing any of
+its tests. The native lock fixtures require a verified ordinary disposable
+Windows GUI account and are not run here.
 The overview harness compiles the model and view together, without linking the
 native panel or core crate.
 The Python inventory tests use only the standard library. No application
-code is executed against Windows, no installer or package is built, no
-dependency graph is fetched for these models, and no artifacts or releases
-are published. On this branch ordinary packaging CI is intentionally
+code is executed against Windows; no installer or package is built and no
+artifacts or releases are published. The schema-2 manifest test uses the
+existing pinned workspace dependency lock (including ed25519-dalek/sha2 and
+existing transitive dependencies); Cargo may obtain those exact locked crates
+from their existing sources. No new dependency versions are introduced. A
+prototype-only `hoek-update` lib target points at the pure parser and turns
+automatic binaries off; the production updater is not built/run in this job,
+and this manifest change must not be merged into a production branch. On this branch ordinary packaging CI is intentionally
 skipped; retain its normal protection on actual development/release
 branches and do not merge the branch-only skip change as a release policy.
 
 ## Scope of the checks
 
-- `standalone/maintenance_policy.rs`: pure maintenance coordination state
-  transitions; no runtime lock ownership, MSI execute sequence or rollback
-  implementation.
+- `standalone/maintenance_policy.rs` and `maintenance_lock.rs`:
+  maintenance coordination state transitions and bounded record codec; Linux
+  pure tests only. Windows native helper FFI is compiled/linked but not run.
+  No maintenance lease is wired into runtime, MSI, or NSIS servicing. No
+  live interprocess lock ownership, nested transaction or rollback proof.
 - `standalone/module_manifest.rs`: pure manifest metadata validation; no
   dynamic loading, sandbox or installed module.
 - `standalone/protocol_model.rs`: pure version/role/response and state
@@ -37,11 +48,17 @@ branches and do not merge the branch-only skip change as a release policy.
 - `standalone/overview_view.rs` and `overview_harness.rs`: pure overview view
   geometry, hit targets and selection against the exact standalone model; no
   native renderer, screenshots, window capture, input hooks or desktop changes.
+- `standalone/manifest_v2.rs`: pure canonical signed-manifest parser and
+  verifier, artifact metadata/version binding and payload hash checks; no
+  credentials, downloads, signing private key, installed metadata probe or
+  installer execution. The tests use public verification material only.
 - [MSI inventory prototype](../installer/msi-prototype/README.md): pure
   source inventory only, no MSI/WiX executable.
 
-No new third-party Rust/Python dependencies or copied project code are
-introduced by this test harness. The Rust toolchain is obtained through
+No new third-party Rust/Python dependency versions or copied project code are
+introduced by this test harness. The schema-2 parser uses the updater's
+already-locked Ed25519 verification and SHA-256 crates; see the existing
+crate lock and dependency license notices. The Rust toolchain is obtained through
 official rustup; see [Rust license](https://www.rust-lang.org/policies/licenses)
 and [checkout MIT license](https://github.com/actions/checkout/blob/v4.2.2/LICENSE).
 The workflow references these tools and does not redistribute them. The
