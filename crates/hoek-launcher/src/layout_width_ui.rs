@@ -130,7 +130,7 @@ unsafe fn layout(hwnd:HWND)->Result<(),String>{
     if left<dip(140,dpi)||right<dip(180,dpi)||content_h<dip(70,dpi){
         return Err("Work area is too small for the layout-width editor; use Open config to edit the file manually.".into());
     }
-    let move_control=|id,x,y,w,h|->Result<(),String>{
+    let move_control=|id:i32,x:i32,y:i32,w:i32,h:i32|->Result<(),String>{
         if MoveWindow(GetDlgItem(hwnd,id),x,y,w.max(1),h.max(1),1)==0{
             Err("Layout-width editor layout failed.".into())
         }else{Ok(())}
