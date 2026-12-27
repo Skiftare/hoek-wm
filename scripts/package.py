@@ -21,7 +21,7 @@ def main():
             if data[pe:pe+6]!=b'PE\0\0d\x86': raise ValueError(f'{exe} is not x86-64 PE')
             shutil.copyfile(exe,stage/exe.name)
         (stage/'docs').mkdir()
-        for rel in ['ARCHITECTURE.md','docs/VALIDATION.md','docs/RELEASES.md']:
+        for rel in ['ARCHITECTURE.md','docs/VALIDATION.md','docs/RELEASES.md','docs/COMPATIBILITY.md']:
             shutil.copyfile(ROOT/rel,stage/rel)
         readme=(ROOT/'README.md').read_text(encoding='utf-8')
         (stage/'README.md').write_text(readme.replace('(crates/hoek-config/config.example.toml)','(hoek.example.toml)'),encoding='utf-8')

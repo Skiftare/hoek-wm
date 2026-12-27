@@ -25,6 +25,7 @@ Var WasPanel
 !define MUI_FINISHPAGE_RUN_TEXT "Start Hoek"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\HoekWM"
+InstallDirRegKey HKCU "${UNKEY}" "InstallLocation"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
@@ -90,6 +91,7 @@ Section "Hoek (required)" Main
  !cd "docs"
  File "VALIDATION.md"
  File "RELEASES.md"
+ File "COMPATIBILITY.md"
  !cd ".."
 !ifdef SIGNED_FEED
  ; Trust bootstrap only. Never overwrite an existing user trust anchor.
@@ -108,6 +110,7 @@ Section "Hoek (required)" Main
  WriteRegDWORD HKCU "${UNKEY}" "NoRepair" 1
  CreateDirectory "$SMPROGRAMS\Hoek"
  CreateShortcut "$SMPROGRAMS\Hoek\Start Hoek.lnk" "$INSTDIR\hoek-session.exe"
+ CreateShortcut "$SMPROGRAMS\Hoek\Deactivate Hoek.lnk" "$INSTDIR\hoek-session.exe" "--deactivate"
  CreateShortcut "$SMPROGRAMS\Hoek\Update Hoek.lnk" "$INSTDIR\hoek-update.exe"
  CreateShortcut "$SMPROGRAMS\Hoek\Uninstall Hoek.lnk" "$INSTDIR\Uninstall.exe"
  ${If} $WasWM == 2
@@ -163,6 +166,7 @@ Section "Uninstall"
  !insertmacro STOP_ALL UnStopFailed
  Delete "$SMSTARTUP\Hoek.lnk"
  Delete "$SMPROGRAMS\Hoek\Start Hoek.lnk"
+ Delete "$SMPROGRAMS\Hoek\Deactivate Hoek.lnk"
  Delete "$SMPROGRAMS\Hoek\Update Hoek.lnk"
  Delete "$SMPROGRAMS\Hoek\Uninstall Hoek.lnk"
  RMDir "$SMPROGRAMS\Hoek"
@@ -177,6 +181,7 @@ Section "Uninstall"
  Delete "$INSTDIR\ARCHITECTURE.md"
  Delete "$INSTDIR\docs\VALIDATION.md"
  Delete "$INSTDIR\docs\RELEASES.md"
+ Delete "$INSTDIR\docs\COMPATIBILITY.md"
  RMDir "$INSTDIR\docs"
  Delete "$INSTDIR\Uninstall.exe"
  RMDir "$INSTDIR"

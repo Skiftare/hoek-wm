@@ -22,18 +22,19 @@ height_px = 30
 max_results = 8
 
 [hotkeys]
-mod = "Ctrl+Alt"   # Alias used wherever a binding contains Mod.
-                   # Choose another chord if this collides with AltGr on your layout.
+mod = "Win+Ctrl+Alt" # Alias used wherever a binding contains Mod.
+                     # Older Ctrl+Alt profile can conflict with AltGr and editor shortcuts.
+                     # Windows reserves Win chords; verify your system accepts the chosen keys.
 [hotkeys.bindings]
 # The following are built-ins, shown for illustration. Other defaults remain active.
 focus-left = "Mod+H"
 focus-down = "Mod+J"
 focus-up = "Mod+K"
 focus-right = "Mod+L"
-move-left = "Mod+Shift+H"
-move-right = "Mod+Shift+L"
-move-up = "Mod+Shift+K"
-move-down = "Mod+Shift+J"
+move-left = "Mod+Left"
+move-right = "Mod+Right"
+move-up = "Mod+Up"
+move-down = "Mod+Down"
 stack-left = "Mod+U"
 stack-right = "Mod+I"
 unstack = "Mod+O"
@@ -41,9 +42,9 @@ grow = "Mod+Period"
 shrink = "Mod+Comma"
 toggle-float = "Mod+F"
 launcher = "Mod+Space"
-quit = "Mod+Shift+Q"      # Required safe exit.
+quit = "Mod+Q"      # Required safe exit.
 workspace-1 = "Mod+1"           # 1..9 select workspace
-send-to-workspace-1 = "Mod+Shift+1" # 1..9 send focused window
+send-to-workspace-1 = "Mod+F1" # F1..F9 send focused window
 # To unbind an optional action, give it an empty string, e.g. grow = "".
 
 # Rules are optional and evaluated top to bottom. If no rule matches: tile.

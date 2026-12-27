@@ -3,7 +3,7 @@ use hoek_core::Rect;
 use std::{
     ffi::c_void,
     mem::{size_of, zeroed},
-    ptr::{null, null_mut},
+    ptr::null_mut,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -200,17 +200,45 @@ pub fn snapshot(id: Id) -> Option<WINDOWPLACEMENT> {
         (GetWindowPlacement(hwnd(id), &mut p) != 0).then_some(p)
     }
 }
-pub fn restore(id: Id, original: &WINDOWPLACEMENT, keep_state: bool) {
-    unsafe {
-        let mut p = *original;
-        if keep_state {
-            if let Some(now) = snapshot(id) {
-                p.showCmd = now.showCmd;
-            }
+/// Preserve the user's normal/minimized/maximized show state and its restore-to-maximized flag.
+/// For our own parked window request its original normal placement without stealing focus.
+pub fn restoration(id: Id, original: &WINDOWPLACEMENT, keep_state: bool) -> WINDOWPLACEMENT {
+    let mut p = *original;
+    if keep_state {
+        if let Some(now) = snapshot(id) {
+            p.showCmd = now.showCmd;
+            p.flags = now.flags;
+            p.ptMinPosition = now.ptMinPosition;
+            p.ptMaxPosition = now.ptMaxPosition;
         }
-        p.flags |= WPF_ASYNCWINDOWPLACEMENT;
-        SetWindowPlacement(hwnd(id), &p);
+    } else {
+        p.flags &= !WPF_RESTORETOMAXIMIZED;
+        p.showCmd = SW_SHOWNOACTIVATE as u32;
     }
+    if p.showCmd == SW_SHOWNORMAL as u32 {
+        p.showCmd = SW_SHOWNOACTIVATE as u32;
+    }
+    p.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    p
+}
+pub fn restore(id: Id, placement: &WINDOWPLACEMENT) -> bool {
+    unsafe { SetWindowPlacement(hwnd(id), placement) != 0 }
+}
+pub fn restored(id: Id, want: &WINDOWPLACEMENT) -> bool {
+    snapshot(id).is_some_and(|p| {
+        let have = p.rcNormalPosition;
+        let target = want.rcNormalPosition;
+        let want_iconic = [SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_MINIMIZE]
+            .iter()
+            .any(|&v| v as u32 == want.showCmd);
+        let want_zoomed = SW_SHOWMAXIMIZED as u32 == want.showCmd;
+        iconic(id) == want_iconic
+            && zoomed(id) == want_zoomed
+            && have.left == target.left
+            && have.top == target.top
+            && have.right == target.right
+            && have.bottom == target.bottom
+    })
 }
 pub fn position(id: Id, r: Rect) -> bool {
     unsafe {
@@ -238,7 +266,4 @@ pub fn windows() -> Vec<Id> {
     }
     ws.reverse();
     ws
-}
-pub fn find_controller() -> HWND {
-    unsafe { FindWindowW(wide("HoekControllerWindow").as_ptr(), null()) }
 }

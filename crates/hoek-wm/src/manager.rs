@@ -49,6 +49,7 @@ pub struct Manager {
     layouts: BTreeMap<Desk, Layout>,
     active: HashMap<Monitor, u8>,
     focus: Option<PendingFocus>,
+    stopped: bool,
     last_fg: Id,
     monitor: Monitor,
 }
@@ -61,6 +62,7 @@ impl Manager {
             layouts: BTreeMap::new(),
             active: HashMap::new(),
             focus: None,
+            stopped: false,
             last_fg: 0,
             monitor: os::mon(os::fg()),
         }
@@ -159,26 +161,107 @@ impl Manager {
             }
         }
     }
-    fn restore_one(id: Id, w: &mut Managed) {
-        if !os::exists(id, w.pid) {
-            return;
-        }
-        if let Some(prev) = w.original_corner.take() {
-            os::set_attr(id, os::CORNER, prev);
-        }
-        // Leave unseen, user-minimized, maximized and externally fullscreen apps in their current state.
+    fn restore_target(id: Id, w: &Managed) -> Option<WINDOWPLACEMENT> {
+        use crate::restore::{policy, Policy};
         let external_full = !os::iconic(id)
             && !os::zoomed(id)
             && os::fullscreen(id, w.desk.0)
-            && os::bounds(id) != w.last_rect;
-        if (w.moved || w.parked) && os::visible(id) && !external_full {
-            os::restore(id, &w.original, !w.parked);
+            && os::bounds(id) != w.last_rect
+            && !matches!(w.delivery.wanted,Some(Target::Tile(r)) if Some(r)==os::bounds(id));
+        match policy(
+            w.moved,
+            w.parked,
+            os::visible(id),
+            external_full,
+            os::zoomed(id),
+        ) {
+            Policy::Leave => None,
+            Policy::OriginalNormal => Some(os::restoration(id, &w.original, false)),
+            Policy::PreserveCurrent => Some(os::restoration(id, &w.original, true)),
         }
+    }
+    fn clear_restoration(w: &mut Managed) {
         w.moved = false;
         w.parked = false;
         w.park_observed = false;
         w.last_rect = None;
         w.delivery.reset();
+    }
+    fn restore_one(id: Id, w: &mut Managed) {
+        if !os::exists(id, w.pid) {
+            return;
+        }
+        if let Some(prev) = w.original_corner {
+            if os::set_attr(id, os::CORNER, prev) {
+                w.original_corner = None;
+            }
+        }
+        let Some(target) = Self::restore_target(id, w) else {
+            // Hidden/fullscreen user windows keep native state. A deferred Hoek park
+            // remains owned until visible/explicitly restored.
+            if !w.parked {
+                Self::clear_restoration(w);
+            }
+            return;
+        };
+        // Same-thread observations do not imply an out-of-process async request
+        // has completed. Keep rollback responsibility until the final state is seen.
+        if os::restore(id, &target) {
+            if !w.delivery.pending() && os::restored(id, &target) {
+                Self::clear_restoration(w);
+            } else if !w.parked {
+                // In floating mode any subsequent manual geometry belongs to the
+                // user. The queued compensation is still sent, but do not claim
+                // ownership of a user's later moves during session deactivation.
+                w.moved = false;
+                w.delivery.reset();
+            }
+        }
+    }
+    /// Stop issuing placement requests; restore in bounded parallel rounds rather
+    /// than waiting per window. The caller has stopped hooks and will exit regardless.
+    pub fn shutdown(&mut self) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        self.stopped = true;
+        self.focus = None;
+        let mut jobs: Vec<(Id, u32, Option<WINDOWPLACEMENT>, Option<u32>)> = Vec::new();
+        for (&id, w) in &self.managed {
+            if os::exists(id, w.pid) {
+                let target = Self::restore_target(id, w);
+                if target.is_some() || w.original_corner.is_some() {
+                    jobs.push((id, w.pid, target, w.original_corner));
+                }
+            }
+        }
+        for pass in 0..3 {
+            for (id, pid, placement, corner) in &jobs {
+                if !os::exists(*id, *pid) {
+                    continue;
+                }
+                if let Some(value) = corner {
+                    os::set_attr(*id, os::CORNER, *value);
+                }
+                if let Some(p) = placement {
+                    // Always issue the first compensation even when already at the
+                    // desired state: a queued minimize or tile may not have run yet.
+                    if pass == 0 || !os::restored(*id, p) {
+                        os::restore(*id, p);
+                    }
+                }
+            }
+            if jobs.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            jobs.retain(|(id, pid, p, c)| {
+                os::exists(*id, *pid)
+                    && (p.as_ref().is_some_and(|p| !os::restored(*id, p))
+                        || c.is_some_and(|v| os::get_attr(*id, os::CORNER) != Some(v)))
+            });
+        }
+        jobs.len()
     }
     pub fn reconcile(&mut self, discover: bool, foreground_event: bool, drag_done: Option<Id>) {
         let mut ids: Vec<Id> = self.managed.keys().copied().collect();
@@ -214,6 +297,13 @@ impl Manager {
             let iconic = os::iconic(id);
             if w.parked && iconic {
                 w.park_observed = true;
+            }
+            if w.floating && (w.moved || w.parked) && !os::cloaked(id) {
+                if let Some(target) = Self::restore_target(id, w) {
+                    if os::restored(id, &target) {
+                        Self::clear_restoration(w);
+                    }
+                }
             }
             let bounds = os::bounds(id);
             let ours = bounds.is_some()
@@ -269,7 +359,8 @@ impl Manager {
                     self.monitor = desk.0;
                     self.active.insert(desk.0, desk.1);
                     let w = self.managed.get_mut(&fg).unwrap();
-                    w.parked = false;
+                    // Leave parked ownership until tile acknowledgement; queued
+                    // restore/minimize may still be pending in the app's input queue.
                     w.park_observed = false;
                     self.include(fg);
                     if let Some(l) = self.layouts.get_mut(&desk) {
@@ -507,8 +598,9 @@ impl Manager {
 }
 impl Drop for Manager {
     fn drop(&mut self) {
-        for (&id, w) in self.managed.iter_mut() {
-            Self::restore_one(id, w);
+        let n = self.shutdown();
+        if n > 0 {
+            eprintln!("hoek-wm: {n} windows did not acknowledge restoration");
         }
     }
 }

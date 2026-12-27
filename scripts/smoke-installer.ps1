@@ -17,6 +17,19 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $dir "$exe.exe"))) { throw "Missing $exe.exe" }
     }
     if ((Get-ItemProperty $reg).InstallLocation -ne $dir) { throw 'Wrong per-user registration' }
+    # NSIS should reuse a previously selected /D directory when updater invokes a new installer with no /D.
+    $repeat = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+    if ($repeat.ExitCode -ne 0 -or (Get-ItemProperty $reg).InstallLocation -ne $dir) { throw 'Upgrade lost original path' }
+    $programs = [Environment]::GetFolderPath('Programs')
+    $shortcut = Join-Path $programs 'Hoek\Deactivate Hoek.lnk'
+    if (-not (Test-Path $shortcut)) { throw 'Deactivate shortcut missing' }
+    $ws = New-Object -ComObject WScript.Shell
+    $link = $ws.CreateShortcut($shortcut)
+    if ($link.Arguments -ne '--deactivate' -or $link.TargetPath -ne (Join-Path $dir 'hoek-session.exe')) { throw 'Deactivate shortcut target mismatch' }
+    # The command is idempotent on a clean desktop: must not start any session.
+    $deactivate = Start-Process -FilePath (Join-Path $dir 'hoek-session.exe') -ArgumentList '--deactivate' -PassThru
+    if (-not $deactivate.WaitForExit(15000)) { $deactivate.Kill(); throw 'Deactivate timed out on clean desktop' }
+    if ($deactivate.ExitCode -ne 0) { throw 'Deactivate on inactive desktop failed' }
     $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Hoek.lnk'
     if (Test-Path $startup) { throw 'Unexpected first-install autostart' }
     $u = Start-Process -FilePath (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru

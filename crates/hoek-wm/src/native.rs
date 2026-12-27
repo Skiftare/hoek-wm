@@ -210,20 +210,29 @@ impl Controller {
         }
     }
 }
-impl Drop for Controller {
-    fn drop(&mut self) {
+impl Controller {
+    fn stop_input(&mut self) {
         unsafe {
             CTRL.store(0, Ordering::Release);
             SetConsoleCtrlHandler(Some(ctrl_handler), 0);
-            for &h in &self.hooks {
+            for h in self.hooks.drain(..) {
                 UnhookWinEvent(h);
             }
-            for &i in &self.keys {
+            for i in self.keys.drain(..) {
                 UnregisterHotKey(self.handle, i);
             }
             if !self.handle.is_null() {
                 KillTimer(self.handle, 1);
                 KillTimer(self.handle, 2);
+            }
+        }
+    }
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.stop_input();
+        unsafe {
+            if !self.handle.is_null() {
                 RemovePropW(self.handle, os::wide("Hoek.ActiveWorkspace").as_ptr());
                 DestroyWindow(self.handle);
             }
@@ -292,39 +301,118 @@ fn launch_panel(path: Option<&Path>) -> Result<Option<OwnedPanel>, String> {
         .map(|c| Some(OwnedPanel(c)))
         .map_err(|e| format!("Cannot launch the session panel: {e}"))
 }
-fn quit_existing() -> Result<(), String> {
+/// External deactivation waits for normal WM shutdown, then closes any standalone
+/// Hoek panel/launcher. Never terminate unrelated or unresponsive processes forcibly.
+fn close_component(class: &str, expected: &[&str], msg: u32, timeout: u32) -> Result<(), String> {
     unsafe {
-        let h = os::find_controller();
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let h = FindWindowW(os::wide(class).as_ptr(), null());
         if h.is_null() {
-            return Err("not running".into());
+            return Ok(());
         }
-        let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, os::pid(h as usize));
+        let pid = os::pid(h as usize);
+        let name = os::exe_name(pid);
+        if !expected.iter().any(|e| name.eq_ignore_ascii_case(e)) {
+            return Err(format!("Unrecognized executable for {class}; not stopped"));
+        }
+        let proc = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
         if proc.is_null() {
             return Err(format!(
-                "cannot wait for this instance: {}",
+                "cannot wait for {name}: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        let sent = PostMessageW(h, QUIT, 0, 0) != 0;
-        let exited = sent && WaitForSingleObject(proc, 7000) == WAIT_OBJECT_0;
+        let sent = os::exists(h as usize, pid) && PostMessageW(h, msg, 0, 0) != 0;
+        let exited = WaitForSingleObject(proc, if sent { timeout } else { 0 }) == WAIT_OBJECT_0;
+        let mut code = 0;
+        let known = exited && GetExitCodeProcess(proc, &mut code) != 0;
         CloseHandle(proc);
-        if exited {
-            Ok(())
-        } else {
-            Err("quit failed or the session did not finish in seven seconds".into())
+        if !exited {
+            return Err(format!(
+                "{name} did not finish in time; left running without force"
+            ));
         }
+        if known && code != 0 {
+            return Err(format!("{name} exited with code {code}; some settings or windows may need manual restoration"));
+        }
+        Ok(())
+    }
+}
+fn quit_existing() -> Result<(), String> {
+    // All exit paths attempted even if the manager is missing or fails; callers
+    // receive a useful failure instead of silently declaring successful restoration.
+    let mut errors = Vec::new();
+    for result in [
+        close_component(
+            "HoekControllerWindow",
+            &["hoek-wm.exe", "hoek-session.exe"],
+            QUIT,
+            7500,
+        ),
+        close_component("HoekPanelWindow", &["hoek-panel.exe"], WM_CLOSE, 2000),
+        close_component("HoekLauncherWindow", &["hoek-launcher.exe"], WM_CLOSE, 2000),
+    ] {
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Deactivation incomplete:\n{}", errors.join("\n")))
+    }
+}
+fn check_hotkeys(bindings: &[hoek_config::Binding]) -> Result<(), String> {
+    println!("Probe of OS-global registrations; run while Hoek is inactive. This cannot detect app-local shortcuts such as AltGr/IDE bindings.");
+    let mut failures = 0;
+    for (i, b) in bindings.iter().enumerate() {
+        let id = i as i32 + 1;
+        unsafe {
+            if RegisterHotKey(null_mut(), id, b.modifiers | MOD_NOREPEAT, b.vk) == 0 {
+                failures += 1;
+                println!(
+                    "UNAVAILABLE {:<23} modifiers={:#x} vk={:#x}: {}",
+                    b.action,
+                    b.modifiers,
+                    b.vk,
+                    std::io::Error::last_os_error()
+                );
+            } else {
+                UnregisterHotKey(null_mut(), id);
+                println!(
+                    "available   {:<23} modifiers={:#x} vk={:#x}",
+                    b.action, b.modifiers, b.vk
+                );
+            }
+        }
+    }
+    if failures == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failures} global hotkeys could not be registered"))
     }
 }
 pub fn run(with_panel: bool) -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let mut path: Option<PathBuf> = None;
+    let mut probing = false;
     while let Some(a) = args.next() {
         if a == "--help" || a == "-h" {
-            println!("Hoek [--config FILE] | --quit\nUse the configured quit hotkey or --quit to restore windows.");
+            println!("Hoek [--config FILE] [--check-hotkeys] | --deactivate (alias --quit)\nRestore managed windows and stop Hoek.");
             return Ok(());
         }
-        if a == "--quit" {
+        if a == "--quit" || a == "--deactivate" {
             return quit_existing();
+        }
+        if a == "--check-hotkeys" {
+            probing = true;
+            continue;
         }
         if a == "--config" {
             path = Some(PathBuf::from(
@@ -336,6 +424,9 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     }
     let cfg = hoek_config::load(path.as_deref()).map_err(|e| e.to_string())?;
     let bindings = cfg.bindings().map_err(|e| e.to_string())?;
+    if probing {
+        return check_hotkeys(&bindings);
+    }
     unsafe {
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
             SetProcessDPIAware();
@@ -375,7 +466,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let mut timer = false;
     let mut ack_armed = false;
     mgr.reconcile(true, true, None);
-    let _owned_panel = if panel_enabled {
+    let owned_panel = if panel_enabled {
         launch_panel(path.as_deref())?
     } else {
         None
@@ -448,6 +539,21 @@ pub fn run(with_panel: bool) -> Result<(), String> {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    control.stop_input();
+    drop(owned_panel);
+    let n = mgr.shutdown();
+    drop(mgr);
+    let stopped_panel =
+        close_component("HoekPanelWindow", &["hoek-panel.exe"], WM_CLOSE, 1000).is_ok();
+    let stopped_launcher =
+        close_component("HoekLauncherWindow", &["hoek-launcher.exe"], WM_CLOSE, 1000).is_ok();
+    drop(control);
+    if n != 0 || !stopped_panel || !stopped_launcher {
+        eprintln!("hoek-wm: deactivation incomplete; {n} windows did not acknowledge restoration; panel stopped={stopped_panel}, launcher stopped={stopped_launcher}");
+        // The requesting --deactivate process reports this code to its caller.
+        // Do not block GUI session shutdown with a modal dialog here.
+        std::process::exit(3);
     }
     Ok(())
 }

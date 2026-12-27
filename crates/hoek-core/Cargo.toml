@@ -1,6 +1,6 @@
 [package]
 name = "hoek-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 publish = false
 description = "Deterministic scrollable column layout; no native handles or OS dependencies"
