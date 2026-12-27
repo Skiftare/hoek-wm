@@ -31,6 +31,9 @@ const DISCOVER: u32 = 2;
 const FOCUS: u32 = 4;
 const INPUT_DESKTOP:u32=8;
 const INPUT_SESSION_LOST:u32=WM_APP+33;
+const INPUT_SESSION_READY:u32=WM_APP+34;
+const DESKTOP_TIMER:usize=3;
+const DESKTOP_POLL_MS:u32=1500;
 static CTRL: AtomicUsize = AtomicUsize::new(0);
 static DIRTY: AtomicU32 = AtomicU32::new(0);
 static DRAG_END: AtomicUsize = AtomicUsize::new(0);
@@ -113,6 +116,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             match w as u32 {
                 WTS_SESSION_LOCK|WTS_SESSION_LOGOFF|WTS_CONSOLE_DISCONNECT|WTS_REMOTE_DISCONNECT=>{
                     PostMessageW(h,INPUT_SESSION_LOST,0,0);
+                }
+                WTS_SESSION_UNLOCK|WTS_CONSOLE_CONNECT|WTS_REMOTE_CONNECT=>{
+                    PostMessageW(h,INPUT_SESSION_READY,0,0);
                 }
                 _=>signal(SYNC|DISCOVER|INPUT_DESKTOP),
             }
@@ -257,6 +263,7 @@ impl Controller {
             if !self.handle.is_null() {
                 KillTimer(self.handle, 1);
                 KillTimer(self.handle, 2);
+                KillTimer(self.handle,DESKTOP_TIMER);
             }
         }
     }
@@ -279,18 +286,12 @@ impl Drop for Controller {
         }
     }
 }
-fn publish(h:HWND,msg:u32,last:&mut u8,n:u8){
-    if *last==n{return}
-    unsafe{
-        let name=os::wide("Hoek.ActiveWorkspace");
-        let ok=if n==0{RemovePropW(h,name.as_ptr());true}else{SetPropW(h,name.as_ptr(),n as usize as HANDLE)!=0};
-        if ok{if msg!=0{PostMessageW(HWND_BROADCAST,msg,n as usize,0);}*last=n;}
-    }
-}
-fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (usize,u32,usize,u8,u8),mgr:&Manager){
-    publish(h,ws,previous_ws,mgr.workspace());
+fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut usize,previous:&mut (usize,u32,usize,usize,u8),mgr:&Manager){
+    let active=mgr.workspace();
     let (focused,pid,count)=mgr.status();let workspaces=mgr.workspace_count();let backend=mgr.desktop_status();
-    let next=(focused,pid,count,workspaces,backend);if *previous==next{return}
+    let next=(focused,pid,count,workspaces,backend);
+    let workspace_changed=*previous_ws!=active;
+    if *previous==next && !workspace_changed{return}
     unsafe{
         let focus_key=os::wide("Hoek.FocusedWindow");let pid_key=os::wide("Hoek.FocusedPid");
         let ok=if focused==0{RemovePropW(h,focus_key.as_ptr());RemovePropW(h,pid_key.as_ptr());true}else{
@@ -298,11 +299,17 @@ fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (us
         };
         let count_ok=SetPropW(h,os::wide("Hoek.ManagedCount").as_ptr(),(count+1) as HANDLE)!=0;
         let ws_key=os::wide("Hoek.WorkspaceCount");
-        let ws_ok=if workspaces==0{RemovePropW(h,ws_key.as_ptr());true}else{SetPropW(h,ws_key.as_ptr(),workspaces as usize as HANDLE)!=0};
+        let ws_ok=if workspaces==0{RemovePropW(h,ws_key.as_ptr());true}else{SetPropW(h,ws_key.as_ptr(),workspaces as HANDLE)!=0};
         let backend_key=os::wide("Hoek.DesktopBackend");
         let backend_ok=SetPropW(h,backend_key.as_ptr(),backend as usize as HANDLE)!=0;
-        if ok && count_ok && ws_ok && backend_ok{
-            *previous=next;if status!=0{PostMessageW(HWND_BROADCAST,status,0,0);}
+        let active_key=os::wide("Hoek.ActiveWorkspace");
+        let active_ok=if active==0{RemovePropW(h,active_key.as_ptr());true}else{SetPropW(h,active_key.as_ptr(),active as HANDLE)!=0};
+        // Both notifications follow the complete property update; panels never
+        // need to fabricate a legacy workspace or clamp a real desktop index.
+        if ok && count_ok && ws_ok && backend_ok && active_ok{
+            *previous=next;*previous_ws=active;
+            if workspace_changed && ws!=0{PostMessageW(HWND_BROADCAST,ws,active,0);}
+            if status!=0{PostMessageW(HWND_BROADCAST,status,0,0);}
         }
     }
 }
@@ -693,12 +700,14 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let mut effective_profile=1usize;let mut hook_status=1usize;
     let logical=registrations.iter().zip(&bindings).filter(|(_,b)|b.is_logical())
         .map(|(r,b)|LogicalBinding{key:b.vk,mods:b.modifiers,action:r.id}).collect::<Vec<_>>();
+    let session_watch=control.watch_session();
+    if let Err(e)=&session_watch{eprintln!("hoek-wm: native session monitor unavailable: {e}; desktop poll disabled");}
     let mut hook=None;
     if profile!=KeyboardProfile::Stock && !logical.is_empty(){
         let selected=if profile==KeyboardProfile::HoekMod{crate::input::LWIN}else{crate::input::F24};
         let installed=(||->Result<HookGuard,String>{
             if !crate::input::same_input_desktop(){return Err("Hoek logical modifier requires the regular Windows input desktop".into())}
-            control.watch_session()?;
+            session_watch.as_ref().map_err(|e|e.to_owned())?;
             HookGuard::install(control.handle,selected,logical)
         })();
         match installed{
@@ -710,7 +719,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
             }
             Err(e)=>{
                 eprintln!("hoek-wm: logical modifier unavailable: {e}; attempting legacy native fallbacks");
-                control.unwatch_session();hook_status=3;
+                hook_status=3;
                 logical_fallback(control.handle,&cfg,&bindings,&mut registrations);
                 for reg in &registrations{if reg.effective.is_some() && !control.keys.contains(&reg.id){control.keys.push(reg.id);}}
             }
@@ -729,8 +738,11 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let taskbar_mode=cfg.desktop.taskbar_mode;
     let full_hide=replace_taskbar && taskbar_mode==hoek_config::TaskbarMode::Hide;
     let wallpaper_asset=if with_panel{cfg.desktop.wallpaper.asset_name()}else{None};
-    // Native virtual desktop capability must be proved before any shell,
-    // wallpaper, taskbar or managed-window mutations.
+    // Native virtual desktop capability and the regular input desktop must be
+    // proved before any shell/wallpaper/taskbar/managed-window mutations.
+    if !crate::input::same_input_desktop(){
+        return Err("Hoek must start on the regular Windows input desktop; no windows were changed.".into())
+    }
     let mut mgr=Manager::new(cfg,path.clone(),journal)?;
     if crate::taskbar::has_owned_pending()? {
         close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,2000)?;
@@ -767,12 +779,18 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     }
     mgr.reconcile(true,true,None);
     publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
+    let mut session_paused=false;
+    // Explorer virtual desktops have no stable public notification ABI. This
+    // low-rate active-session fallback checks only current ID/ordered count;
+    // no enumeration or reflow happens when unchanged. Never poll input keys.
+    let poll_allowed=control.wts_registered;
+    if poll_allowed{unsafe{SetTimer(control.handle,DESKTOP_TIMER,DESKTOP_POLL_MS,None);}}
     unsafe {
         let mut msg: MSG = zeroed();
         loop {
             // Bounded 140ms acknowledgements only while OS commands remain unconfirmed.
             // Steady state blocks in GetMessage: no persistent sampling timer.
-            if !ack_armed && mgr.needs_ack() && DRAGGING.load(Ordering::Acquire) == 0 {
+            if !session_paused && !ack_armed && mgr.needs_ack() && DRAGGING.load(Ordering::Acquire) == 0 {
                 ack_armed = SetTimer(control.handle, 2, 140, None) != 0;
             }
             if let Some(watch)=&panel_watch{
@@ -802,11 +820,38 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                 if active_hook.is_some() && (msg.message==HOOK_LOST || msg.message==INPUT_SESSION_LOST){
                     safety_reason=Some("The logical Hoek modifier/session changed; releasing its hook and restoring the desktop.".into());break;
                 }
+                if msg.message==INPUT_SESSION_LOST{
+                    session_paused=true;KillTimer(control.handle,DESKTOP_TIMER);continue;
+                }
+                if msg.message==INPUT_SESSION_READY{
+                    if crate::input::same_input_desktop(){
+                        if active_hook.as_ref().is_some_and(|guard|!guard.active()){
+                            safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break;
+                        }
+                        session_paused=false;
+                        if poll_allowed{SetTimer(control.handle,DESKTOP_TIMER,DESKTOP_POLL_MS,None);}
+                        mgr.reconcile(true,true,None);publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
+                    }
+                    continue;
+                }
+                if msg.message==WM_TIMER && msg.wParam==DESKTOP_TIMER{
+                    if !crate::input::same_input_desktop(){
+                        if active_hook.is_some(){safety_reason=Some("Windows input desktop changed; releasing logical modifier.".into());break}
+                        session_paused=true;KillTimer(control.handle,DESKTOP_TIMER);continue
+                    }
+                    if active_hook.as_ref().is_some_and(|guard|!guard.active()){
+                        safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break;
+                    }
+                    if !session_paused && DRAGGING.load(Ordering::Acquire)==0 && mgr.poll_desktop_changed(){
+                        mgr.reconcile(true,false,None);publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
+                    }
+                    continue;
+                }
                 if msg.message==LOGICAL_WAKE{
                     if let Some(guard)=&active_hook{
-                        if !guard.active(){safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break}
+                        if !guard.active() || !crate::input::same_input_desktop(){safety_reason=Some("Logical modifier/input desktop changed; restoring the desktop.".into());break}
                         for id in guard.drain(){
-                            if !guard.active(){safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break}
+                            if !guard.active() || !crate::input::same_input_desktop(){safety_reason=Some("Logical modifier/input desktop changed; restoring the desktop.".into());break}
                             if let Some(action)=logical_keys.get(&id){
                                 mgr.action(action);publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                             }
@@ -823,6 +868,14 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                         if action == "quit" {
                             break;
                         }
+                        if session_paused{continue}
+                        if !crate::input::same_input_desktop(){
+                            if active_hook.is_some(){safety_reason=Some("Windows input desktop changed; releasing logical modifier.".into());break;}
+                            session_paused=true;KillTimer(control.handle,DESKTOP_TIMER);continue;
+                        }
+                        if active_hook.as_ref().is_some_and(|guard|!guard.active()){
+                            safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break;
+                        }
                         mgr.action(action);
                         publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
@@ -831,7 +884,10 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                 if msg.message == WM_TIMER && msg.wParam == 2 {
                     KillTimer(control.handle, 2);
                     ack_armed = false;
-                    if DRAGGING.load(Ordering::Acquire) == 0 {
+                    if active_hook.as_ref().is_some_and(|guard|!guard.active() || !crate::input::same_input_desktop()){
+                        safety_reason=Some("Logical modifier/input desktop changed; restoring the desktop.".into());break;
+                    }
+                    if !session_paused && DRAGGING.load(Ordering::Acquire) == 0 {
                         mgr.reconcile(false, false, None);
                         publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
@@ -855,10 +911,19 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                     // Explorer virtual desktops share the normal Win32 input
                     // desktop. A switch between them is ordinary reconciliation.
                     // Secure/UAC/session desktop changes fail closed instead.
-                    if flags&INPUT_DESKTOP!=0 && active_hook.is_some() && !crate::input::same_input_desktop(){
-                        safety_reason=Some("Windows input desktop changed; releasing logical modifier.".into());break;
+                    if flags&INPUT_DESKTOP!=0{
+                        if !crate::input::same_input_desktop(){
+                            if active_hook.is_some(){safety_reason=Some("Windows input desktop changed; releasing logical modifier.".into());break;}
+                            session_paused=true;KillTimer(control.handle,DESKTOP_TIMER);
+                        }else if session_paused{
+                            session_paused=false;
+                            if poll_allowed{SetTimer(control.handle,DESKTOP_TIMER,DESKTOP_POLL_MS,None);}
+                        }
                     }
-                    if flags != 0 && DRAGGING.load(Ordering::Acquire) == 0 {
+                    if active_hook.as_ref().is_some_and(|guard|!guard.active() || !crate::input::same_input_desktop()){
+                        safety_reason=Some("Logical modifier/input desktop changed; restoring the desktop.".into());break;
+                    }
+                    if !session_paused && flags != 0 && DRAGGING.load(Ordering::Acquire) == 0 {
                         mgr.reconcile(
                             flags & DISCOVER != 0,
                             flags & FOCUS != 0,

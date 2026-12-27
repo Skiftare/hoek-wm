@@ -91,13 +91,16 @@ pub fn bounds(id: Id) -> Option<Rect> {
     }
 }
 /// Documented DWM attribute 9 is extended visible frame bounds in screen pixels.
-pub fn frame_bounds(id:Id)->Option<Rect>{
+pub fn exact_frame_bounds(id:Id)->Option<Rect>{
     if iconic(id){return None}
     unsafe {
         let mut r:RECT=zeroed();
         let ok=DwmGetWindowAttribute(hwnd(id),9,(&mut r as *mut RECT).cast::<c_void>(),size_of::<RECT>() as u32)>=0;
-        if ok && r.right>r.left && r.bottom>r.top{Some(rect(r))}else{bounds(id)}
+        (ok && r.right>r.left && r.bottom>r.top).then(||rect(r))
     }
+}
+pub fn frame_bounds(id:Id)->Option<Rect>{
+    if iconic(id){None}else{exact_frame_bounds(id).or_else(||bounds(id))}
 }
 pub fn matches_frame(id:Id,target:Rect)->bool {
     frame_bounds(id).is_some_and(|actual|crate::frame::matches(target,actual))

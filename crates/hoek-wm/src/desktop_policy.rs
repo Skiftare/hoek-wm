@@ -18,7 +18,8 @@ pub fn inactive_restore(
     if parked || !identity_and_desktop || !normal_cloaked { return InactiveRestore::Defer; }
     match owned_frame {
         Some(true) if original_outer && !pending => InactiveRestore::RestoreGeometry,
-        Some(false) if !pending => InactiveRestore::Leave, // user moved it
+        // A mismatch while cloaked may be OS geometry rather than a user
+        // drag. Never overwrite it, but retain recovery until verifiable.
         _ => InactiveRestore::Defer,
     }
 }
@@ -35,7 +36,7 @@ mod tests {
     }
     #[test] fn restore_only_verified_inactive_normal_geometry(){
         assert_eq!(inactive_restore(true,false,true,true,Some(true),false,true),InactiveRestore::RestoreGeometry);
-        assert_eq!(inactive_restore(true,false,true,true,Some(false),false,true),InactiveRestore::Leave);
+        assert_eq!(inactive_restore(true,false,true,true,Some(false),false,true),InactiveRestore::Defer);
         assert_eq!(inactive_restore(false,false,false,false,None,false,false),InactiveRestore::Leave);
     }
     #[test] fn do_not_reveal_minimized_or_unverified_windows(){
