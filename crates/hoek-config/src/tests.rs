@@ -273,7 +273,7 @@ muted = "#95a0ad"
     let mut defaults = AppearanceConfig::default();
     defaults.radius_px = 4;
     assert_eq!(cfg.appearance, defaults);
-    let custom = Config::from_toml(&old_without_new_key.replace("#101419", "#202020")).unwrap();
+    let custom = Config::from_toml(&old.replace("#101419", "#202020")).unwrap();
     assert_eq!(custom.appearance.background, Rgb::new(32, 32, 32));
     assert_eq!(custom.appearance.accent, Rgb::new(114, 222, 209));
     let partial = Config::from_toml("[appearance]\naccent='#72ded1'").unwrap();
@@ -353,7 +353,7 @@ fn only_complete_old_stock_binding_profile_migrates() {
     // Explicitly reverting the new sample is a deliberate user customization.
     let reverted = Config::from_toml(&old).unwrap();
     assert!(reverted.bindings().unwrap().contains(&Binding { action: "focus-left".into(), modifiers: 11, vk: b'H'.into() }));
-    let custom = Config::from_toml(&old.replace("grow = \"Mod+Period\"", "grow = \"Mod+F10\"")).unwrap();
+    let custom = Config::from_toml(&old_without_new_key.replace("grow = \"Mod+Period\"", "grow = \"Mod+F10\"")).unwrap();
     assert!(custom.bindings().unwrap().contains(&Binding { action: "focus-left".into(), modifiers: 11, vk: b'H'.into() }));
     let partial = Config::from_toml("[hotkeys.bindings]\nfocus-left='Mod+H'").unwrap();
     assert!(partial.bindings().unwrap().contains(&Binding { action: "focus-left".into(), modifiers: 11, vk: b'H'.into() }));
