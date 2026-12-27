@@ -6,7 +6,7 @@ impl Chord{
     pub fn pack(self)->usize {((self.mods as usize)<<16)|(self.vk as usize)}
     pub fn label(self)->String{
         let mut parts=Vec::<String>::new();
-        for (bit,name) in [(8,"Win"),(2,"Ctrl"),(1,"Alt"),(4,"Shift")]{if self.mods&bit!=0{parts.push(name.into());}}
+        for (bit,name) in [(16,"Hoek"),(8,"Win"),(2,"Ctrl"),(1,"Alt"),(4,"Shift")]{if self.mods&bit!=0{parts.push(name.into());}}
         let key=match self.vk{
             0x0d=>"Enter".to_owned(),0x25=>"Left".to_owned(),0x26=>"Up".to_owned(),0x27=>"Right".to_owned(),0x28=>"Down".to_owned(),
             0x20=>"Space".to_owned(),0x30..=0x39|0x41..=0x5a=>char::from_u32(self.vk).unwrap_or('?').to_string(),
@@ -21,7 +21,7 @@ pub fn protected(mods:u32,key:u32)->bool{
     (m==8 && key==0x4c) || (m==3 && key==0x2e)
 }
 pub fn can_fallback(requested:Chord,fallback:Chord,error:u32,occupied:&[Chord])->bool{
-    error==1409 && requested!=fallback && !protected(fallback.mods,fallback.vk) && !occupied.contains(&fallback)
+    error==1409 && requested.mods&16==0 && fallback.mods&16==0 && requested!=fallback && !protected(fallback.mods,fallback.vk) && !occupied.contains(&fallback)
 }
 pub fn diagnostic_bit(action:&str)->usize{
     let bit=match action{
@@ -58,5 +58,7 @@ mod tests{
         assert_eq!(diagnostic_bit("launcher"),1<<14);
         assert_eq!(diagnostic_bit("workspace-0"),0);
         let c=Chord{mods:11,vk:0x0d};assert_eq!(c.label(),"Win+Ctrl+Alt+Enter");assert_eq!(c.pack(),0x000b000d);
+        let logical=Chord{mods:16|4,vk:0x25};assert_eq!(logical.label(),"Hoek+Shift+Left");assert_eq!(logical.pack(),0x00140025);
+        assert!(!can_fallback(logical,c,1409,&[]));
     }
 }

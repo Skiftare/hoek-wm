@@ -1,5 +1,7 @@
 use crate::{
     ack::{Ack, Step},
+    desktops::{DesktopBackend,DesktopId,DesktopSnapshot},
+    desktop_policy::{self,InactiveRestore},
     platform::{self as os, Id, Monitor},
     viewport::fits,
 };
@@ -12,7 +14,16 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
-type Desk = (Monitor, u8);
+type Desk = (Monitor,DesktopId);
+fn membership_matches(backend:&DesktopBackend,current:Option<DesktopId>,id:Id)->bool {
+    desktop_policy::current_membership(current.map(|d|d.0),
+        backend.window(id).ok().map(|w|(w.id.0,w.on_current)))
+}
+fn on_current(backend:&DesktopBackend,current:Option<DesktopId>,id:Id)->bool {
+    // Match both documented membership and a fresh actual active GUID.
+    // The latter handles pinned/ambiguous windows during a desktop change.
+    current.is_some() && membership_matches(backend,current,id) && backend.current_id().ok()==current
+}
 fn key(id: Id) -> WindowId {
     WindowId(id as u64)
 }
@@ -20,6 +31,10 @@ fn key(id: Id) -> WindowId {
 enum Target {
     Park,
     Tile(Rect),
+}
+enum GeometryRestore {
+    Current{placement:WINDOWPLACEMENT,desktop:DesktopId},
+    Inactive{outer:Rect,desktop:DesktopId},
 }
 struct PendingFocus {
     id: Id,
@@ -34,6 +49,10 @@ struct Managed {
     unpark_wait: Option<Instant>,
     desk: Desk,
     original: WINDOWPLACEMENT,
+    original_outer:Option<Rect>,
+    desktop_current:bool,
+    pending_move:Option<(DesktopId,Instant)>,
+    recover_minimize:bool,
     original_corner: Option<u32>,
     // parked is a minimize initiated by us, never a user minimize.
     parked: bool,
@@ -43,6 +62,8 @@ struct Managed {
     suspended: bool,
     moved: bool,
     last_rect: Option<Rect>,
+    issued_rect:Option<Rect>,
+    uncertain_geometry:bool,
     delivery: Ack<Target>,
 }
 pub struct Manager {
@@ -51,8 +72,10 @@ pub struct Manager {
     config_path: Option<PathBuf>,
     managed: HashMap<Id, Managed>,
     layouts: BTreeMap<Desk, Layout>,
-    active: HashMap<Monitor, u8>,
-    created_workspaces: HashMap<Monitor,crate::workspaces::WorkspaceRange>,
+    desktops:DesktopBackend,
+    current:Option<DesktopId>,
+    ordered:Vec<DesktopId>,
+    pending_switch:Option<(DesktopId,Instant)>,
     terminal: crate::terminal::TerminalLauncher,
     focus: Option<PendingFocus>,
     stopped: bool,
@@ -60,21 +83,23 @@ pub struct Manager {
     monitor: Monitor,
 }
 impl Manager {
-    pub fn new(cfg: Config, config_path: Option<PathBuf>, journal:crate::recovery::NativeJournal) -> Self {
-        Self {
+    pub fn new(cfg: Config, config_path: Option<PathBuf>, journal:crate::recovery::NativeJournal) -> Result<Self,String> {
+        let desktops=DesktopBackend::open().map_err(|e|format!("Native virtual desktop backend unavailable: {e}. Use Windows Win+Tab; Hoek did not activate."))?;
+        let initial=desktops.snapshot()?;
+        if !initial.ordered.contains(&initial.active){return Err("Current native desktop unknown; Hoek did not activate".into());}
+        Ok(Self {
             cfg,
             journal,
             config_path,
             managed: HashMap::new(),
             layouts: BTreeMap::new(),
-            active: HashMap::new(),
-            created_workspaces:HashMap::new(),
+            desktops,current:Some(initial.active),ordered:initial.ordered,pending_switch:None,
             terminal: Default::default(),
             focus: None,
             stopped: false,
             last_fg: 0,
             monitor: os::mon(os::fg()),
-        }
+        })
     }
     fn layout(&mut self, desk: Desk) -> &mut Layout {
         let gap = self.cfg.layout.gap_px;
@@ -83,24 +108,48 @@ impl Manager {
             .entry(desk)
             .or_insert_with(|| Layout::new(gap, width))
     }
-    fn active(&self, m: Monitor) -> u8 {
-        *self.active.get(&m).unwrap_or(&1)
+    fn apply_snapshot(&mut self,snapshot:DesktopSnapshot){
+        let before=self.current;
+        self.current=snapshot.ordered.contains(&snapshot.active).then_some(snapshot.active);
+        self.ordered=snapshot.ordered;
+        if before!=self.current{
+            self.focus=None;
+            self.last_fg=0;
+        }
+        if let Some((target,deadline))=self.pending_switch{
+            if self.current==Some(target) || (before.is_some() && self.current!=before)
+                || Instant::now()>=deadline {self.pending_switch=None;}
+        }
+        // Keep per-GUID layout/camera state across native desktop switches.
+        // Deleted desktops can be removed only once all windows migrated away.
+        let ordered=&self.ordered;
+        self.layouts.retain(|desk,layout|ordered.contains(&desk.1)||!layout.is_empty());
     }
-    pub fn workspace(&self) -> u8 {
-        self.active(self.monitor)
+    fn refresh_snapshot(&mut self){
+        match self.desktops.snapshot(){
+            Ok(s)=>self.apply_snapshot(s),
+            Err(e)=>{
+                if self.current.is_some(){eprintln!("hoek-wm: native desktop snapshot unavailable; layout paused: {e}");}
+                self.current=None;self.ordered.clear();self.focus=None;
+                if self.pending_switch.is_some_and(|(_,deadline)|Instant::now()>=deadline){self.pending_switch=None;}
+            }
+        }
     }
-    pub fn workspace_count(&self)->u8 {
-        self.created_workspaces.get(&self.monitor).copied().unwrap_or_default().count()
+    fn current_desk(&self,m:Monitor)->Option<Desk>{self.current.filter(|_|m!=0).map(|d|(m,d))}
+    pub fn workspace(&self) -> usize {
+        self.current.and_then(|id|self.ordered.iter().position(|&d|d==id)).map_or(0,|i|i+1)
     }
-    fn ensure_through(&mut self,monitor:Monitor,n:u8){
-        let max=self.created_workspaces.entry(monitor).or_default().extend(n);
-        for number in 1..=max{self.layout((monitor,number));}
+    pub fn workspace_count(&self)->usize {
+        if self.current.is_some(){self.ordered.len()}else{0}
     }
+    pub fn desktop_status(&self)->u8{if self.current.is_some(){2}else{3}}
     pub fn status(&self)->(Id,u32,usize){
-        let desk=(self.monitor,self.active(self.monitor));
+        let Some(desk)=self.current_desk(self.monitor) else{return (0,0,0)};
         let fg=os::fg();
-        let focused=self.managed.get(&fg).filter(|w|w.claimed && w.in_layout && !w.floating && !w.parked && w.desk==desk && self.journal.owns(fg)==Some(true)).map_or((0,0),|w|(fg,w.pid));
-        let count=self.managed.values().filter(|w|w.claimed && w.in_layout && !w.floating && w.desk==desk).count();
+        let focused=self.managed.get(&fg).filter(|w|w.desktop_current && w.claimed && w.in_layout && !w.floating && !w.parked && w.desk==desk && self.journal.owns(fg)==Some(true) && on_current(&self.desktops,self.current,fg)).map_or((0,0),|w|(fg,w.pid));
+        let count=if self.desktops.current_id().ok()==self.current{
+            self.managed.iter().filter(|(id,w)|w.desktop_current && w.claimed && w.in_layout && !w.floating && w.desk==desk && membership_matches(&self.desktops,self.current,**id)).count()
+        }else{0};
         (focused.0,focused.1,count)
     }
     fn detach(&mut self, id: Id) {
@@ -132,7 +181,7 @@ impl Manager {
         }
     }
     fn adopt(&mut self, id: Id) {
-        if self.managed.contains_key(&id) || !os::eligible(id) {
+        if self.managed.contains_key(&id) || !os::eligible(id) || !on_current(&self.desktops,self.current,id) {
             return;
         }
         let pid = os::pid(id);
@@ -147,7 +196,8 @@ impl Manager {
         if mon == 0 {
             return;
         }
-        let desk = (mon, self.active(mon));
+        let Some(desk)=self.current_desk(mon) else{return};
+        let original_outer=os::bounds(id);
         let mut floating = matches!(policy, WindowPolicy::Float);
         let claimed = if floating {false} else {
             match self.journal.claim(id,pid,original) {
@@ -163,7 +213,7 @@ impl Manager {
                 release_blocked:false,
                 unpark_wait:None,
                 desk,
-                original,
+                original,original_outer,desktop_current:true,pending_move:None,recover_minimize:false,
                 original_corner: None,
                 parked: false,
                 park_observed: false,
@@ -171,18 +221,23 @@ impl Manager {
                 in_layout: false,
                 suspended: false,
                 moved: false,
-                last_rect: None,
+                last_rect: None,issued_rect:None,uncertain_geometry:false,
                 delivery: Ack::default(),
             },
         );
         if !floating {
+            if !on_current(&self.desktops,self.current,id) {
+                // Desktop changed during journal claim; no visual mutation.
+                if self.journal.forget(id).is_ok(){self.managed.remove(&id);}else{self.managed.get_mut(&id).unwrap().release_blocked=true;}
+                return;
+            }
             if self.set_corner(id) {self.include(id);}
             else {self.managed.get_mut(&id).unwrap().floating=true;self.release_many(&[id]);}
         }
     }
     fn set_corner(&mut self, id: Id)->bool {
         if let Some(w) = self.managed.get_mut(&id) {
-            if !w.claimed{return false}
+            if !w.claimed || !on_current(&self.desktops,self.current,id){return false}
             if w.original_corner.is_some(){return true}
             let want=os::corner(self.cfg.appearance.radius_px);
             if let Some(prev)=os::get_attr(id,os::CORNER) {
@@ -190,7 +245,7 @@ impl Manager {
                     if let Err(e)=self.journal.record_corner(id,prev,want){
                         eprintln!("hoek-wm: corner journal failed: {e}");return false
                     }
-                    if self.journal.owns(id)!=Some(true){return false}
+                    if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id){return false}
                     w.original_corner=Some(prev);
                     os::set_attr(id,os::CORNER,want);
                 }
@@ -204,10 +259,12 @@ impl Manager {
             && !os::zoomed(id)
             && os::fullscreen(id, w.desk.0)
             && !w.last_rect.is_some_and(|r|os::matches_frame(id,r))
+            && !w.issued_rect.is_some_and(|r|os::matches_frame(id,r))
             && !matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
         let live_owned=w.last_rect.is_some_and(|r|os::matches_frame(id,r))
+            || w.issued_rect.is_some_and(|r|os::matches_frame(id,r))
             || matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
-        let changed_after_ack=w.moved && !w.parked && !w.delivery.pending()
+        let changed_after_ack=w.moved && !w.parked && !w.delivery.pending() && !w.uncertain_geometry
             && !os::iconic(id) && !os::zoomed(id) && !live_owned;
         if changed_after_ack{return None}
         match policy(
@@ -228,13 +285,14 @@ impl Manager {
         w.park_observed = false;
         w.unpark_wait=None;
         w.last_rect = None;
+        w.issued_rect=None;w.uncertain_geometry=false;
         w.delivery.reset();
     }
     /// Release only claims still matching the HWND marker and process identity.
     /// All restore requests are sent in parallel bounded rounds. Never forget a
     /// claim on timeout, and never retry a new tiling operation on unresolved float.
     fn release_many(&mut self,ids:&[Id])->usize {
-        let mut jobs: Vec<(Id,Option<WINDOWPLACEMENT>,Option<u32>)>=Vec::new();
+        let mut jobs: Vec<(Id,Option<GeometryRestore>,Option<u32>)>=Vec::new();
         let mut complete=Vec::new();
         let mut unresolved=0usize;
         for &id in ids {
@@ -246,8 +304,43 @@ impl Manager {
                 None=>{unresolved+=1;continue},
                 Some(true)=>{}
             }
-            let target=Self::restore_target(id,w);
-            // Preserve a user-modified corner preference, if it no longer matches ours.
+            let membership=self.desktops.window(id).ok();
+            let attempted=w.moved||w.issued_rect.is_some()||w.delivery.pending()||w.uncertain_geometry;
+            let currently_owned=membership.as_ref().is_some_and(|d|d.on_current&&self.current==Some(d.id));
+            let target=if currently_owned {
+                // User-minimized/maximized windows must not be shown/restored
+                // merely because Hoek is exiting. Keep owned geometry pending.
+                if (attempted||w.parked) && (os::zoomed(id)||(!w.parked&&os::iconic(id))){
+                    unresolved+=1;continue;
+                }
+                if w.uncertain_geometry{
+                    unresolved+=1;continue;
+                }
+                let p=Self::restore_target(id,w);
+                if p.is_none()&&(w.parked||w.delivery.pending()){
+                    unresolved+=1;continue;
+                }
+                p.map(|placement|GeometryRestore::Current{placement,desktop:membership.as_ref().unwrap().id})
+            }else{
+                let inactive=membership.as_ref().filter(|d|!d.on_current&&self.current.is_some()&&self.ordered.contains(&d.id));
+                // No inactive ShowWindow, unpark, desktop switch or movement of
+                // unrelated windows. Only exact previously-owned normal geometry
+                // can be restored via nonactivating screen-coordinate SetWindowPos.
+                let owned_frame=if w.last_rect.is_some()||w.issued_rect.is_some(){
+                    os::frame_bounds(id).map(|frame|w.last_rect.is_some_and(|r|crate::frame::matches(r,frame))
+                        || w.issued_rect.is_some_and(|r|crate::frame::matches(r,frame)))
+                }else{None};
+                match desktop_policy::inactive_restore(
+                    attempted,w.parked,inactive.is_some(),os::visible(id)&&os::cloaked(id)&&!os::iconic(id)&&!os::zoomed(id),
+                    owned_frame,w.delivery.pending()||w.uncertain_geometry,w.original_outer.is_some()
+                ){
+                    InactiveRestore::Leave=>None,
+                    InactiveRestore::RestoreGeometry=>Some(GeometryRestore::Inactive{
+                        outer:w.original_outer.unwrap(),desktop:inactive.unwrap().id,
+                    }),
+                    InactiveRestore::Defer=>{unresolved+=1;continue;}
+                }
+            };
             let expected=os::corner(self.cfg.appearance.radius_px);
             let corner=match w.original_corner {
                 Some(previous)=>match os::get_attr(id,os::CORNER){
@@ -257,35 +350,67 @@ impl Manager {
                 },
                 None=>None,
             };
-            if target.is_none() && w.parked {unresolved+=1;continue}
             if target.is_none() && corner.is_none(){complete.push(id);}
             else{jobs.push((id,target,corner));}
         }
         let expected_corner=os::corner(self.cfg.appearance.radius_px);
-        // Issue one compensation per job; subsequent bounded rounds observe only,
-        // so a manual user change made while releasing will not be overwritten.
+        // Recheck identity AND desktop immediately before each compensation.
+        // Another native desktop switch during teardown cannot expose a window.
         for (id,placement,corner) in &jobs{
             if self.journal.owns(*id)!=Some(true){continue}
             if let Some(value)=corner{
                 if os::get_attr(*id,os::CORNER)==Some(expected_corner){os::set_attr(*id,os::CORNER,*value);}
             }
-            if self.journal.owns(*id)==Some(true){if let Some(p)=placement{os::restore(*id,p);}}
+            if self.journal.owns(*id)!=Some(true){continue}
+            if let Some(restore)=placement {
+                let membership=self.desktops.window(*id).ok();
+                match restore{
+                    GeometryRestore::Current{placement,desktop} if membership.as_ref().is_some_and(|d|d.on_current&&d.id==*desktop)&&on_current(&self.desktops,Some(*desktop),*id)=>{
+                        // The live show state may have changed since collecting.
+                        // Only Hoek-owned parked requests may unminimize.
+                        let parked=self.managed.get(id).is_some_and(|w|w.parked);
+                        if !os::zoomed(*id)&&os::visible(*id)&&!os::cloaked(*id)&&(parked||!os::iconic(*id)){
+                            os::restore(*id,placement);
+                        }
+                    }
+                    GeometryRestore::Inactive{outer,desktop} if membership.as_ref().is_some_and(|d|!d.on_current&&d.id==*desktop)
+                        && self.desktops.current_id().is_ok_and(|d|d!=*desktop)
+                        && os::visible(*id)&&os::cloaked(*id)&&!os::iconic(*id)&&!os::zoomed(*id)=>{
+                        // Recheck exact owned frame after all previous jobs.
+                        if self.managed.get(id).is_some_and(|w|w.last_rect.is_some_and(|r|os::matches_frame(*id,r))
+                            ||w.issued_rect.is_some_and(|r|os::matches_frame(*id,r))){
+                            os::position_raw(*id,*outer);
+                        }
+                    }
+                    _=>{}
+                }
+            }
         }
         for _ in 0..3 {
             if jobs.is_empty(){break}
             std::thread::sleep(Duration::from_millis(150));
+            let backend=&self.desktops;
             jobs.retain(|(id,p,c)|match self.journal.owns(*id){
                 Some(false)=>{complete.push(*id);false},
                 None=>true,
                 Some(true)=>{
-                    let done=p.as_ref().is_none_or(|p|os::restored(*id,p)) && c.is_none_or(|original|os::get_attr(*id,os::CORNER).is_some_and(|actual|actual==original || actual!=expected_corner));
+                    let geometry=p.as_ref().is_none_or(|p|{
+                        let membership=backend.window(*id).ok();
+                        match p{
+                            GeometryRestore::Current{placement,desktop}=>membership.as_ref().is_some_and(|d|d.id==*desktop)
+                                && os::restored(*id,placement),
+                            GeometryRestore::Inactive{outer,desktop}=>membership.as_ref().is_some_and(|d|d.id==*desktop&&(d.on_current||os::cloaked(*id)))
+                                && !os::iconic(*id)&&!os::zoomed(*id)&&os::visible(*id)&&os::bounds(*id)==Some(*outer),
+                        }
+                    });
+                    let done=geometry && c.is_none_or(|original|os::get_attr(*id,os::CORNER).is_some_and(|actual|actual==original || actual!=expected_corner));
                     if done{complete.push(*id);}!done
                 }
             });
         }
         unresolved+=jobs.len();
-        // If a float release could not be acknowledged, let explicit recovery check the
-        // live target again later instead of fighting user changes during shutdown.
+        // Keep unresolved ownership in the durable journal, including native
+        // inactive windows whose state/geometry could not be safely verified.
         for &id in ids {if !complete.contains(&id){if let Some(w)=self.managed.get_mut(&id){if w.claimed{w.release_blocked=true;}}}}
         for id in complete{
             match self.journal.forget(id){
@@ -298,7 +423,7 @@ impl Manager {
     /// Stop issuing placement requests; restore before clearing durable ownership.
     pub fn shutdown(&mut self)->usize {
         if self.stopped{return 0}
-        self.stopped=true;self.focus=None;
+        self.refresh_snapshot();self.stopped=true;self.focus=None;
         let ids=self.managed.keys().copied().collect::<Vec<_>>();
         let mut n=self.release_many(&ids);
         if n==0 && self.journal.has_pending(){n=1;}
@@ -307,6 +432,7 @@ impl Manager {
     /// Capture pre-session geometry before a panel reserves work area or changes
     /// taskbar auto-hide. No positioning or parking occurs in this phase.
     pub fn capture_initial(&mut self){
+        self.refresh_snapshot();
         for id in os::windows(){self.adopt(id);}
     }
     /// When a shell work-area restore failed, leave the durable journal intact
@@ -316,208 +442,219 @@ impl Manager {
         usize::from(self.journal.has_pending())
     }
     pub fn reconcile(&mut self, discover: bool, foreground_event: bool, drag_done: Option<Id>) {
-        let mut ids: Vec<Id> = self.managed.keys().copied().collect();
+        if self.stopped{return;}
+        let before_desktop=self.current;
+        self.refresh_snapshot();
+        let Some(current)=self.current else{
+            for w in self.managed.values_mut(){
+                if w.delivery.pending(){w.uncertain_geometry=true;w.delivery.reset();}
+                w.desktop_current=false;w.recover_minimize=false;
+                if w.pending_move.is_some_and(|(_,deadline)|Instant::now()>=deadline){w.pending_move=None;}
+            }
+            return;
+        };
+        // A native switch request may return before Explorer publishes the
+        // new active desktop. Don't reflow the old desktop during that gap.
+        if self.pending_switch.is_some(){return;}
+        let mut ids:Vec<Id>=self.managed.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            let w = &self.managed[&id];
-            let ownership = if w.claimed{self.journal.owns(id)}else{Some(os::exists(id,w.pid))};
+            let w=&self.managed[&id];
+            let ownership=if w.claimed{self.journal.owns(id)}else{Some(os::exists(id,w.pid))};
             if ownership==Some(false){
                 if w.claimed{if let Err(e)=self.journal.forget(id){eprintln!("hoek-wm: stale claim cleanup: {e}");}}
-                self.detach(id);
-                self.managed.remove(&id);
-                continue;
+                self.detach(id);self.managed.remove(&id);continue;
             }
             if ownership.is_none(){
                 self.detach(id);
-                let w=self.managed.get_mut(&id).unwrap();w.floating=true;w.release_blocked=true;
+                let w=self.managed.get_mut(&id).unwrap();w.floating=true;w.release_blocked=true;w.desktop_current=false;
                 continue;
             }
-            // Completed user drags and native Win+Shift+Arrow moves migrate ownership.
-            // Never infer monitor ownership from a minimized placeholder/transient placement.
-            let migration = !w.parked
-                && !w.floating
-                && !w.delivery.pending()
-                && !os::iconic(id)
-                && !os::zoomed(id)
-                && os::visible(id)
-                && os::mon(id) != w.desk.0;
-            if os::work(w.desk.0).is_none() || drag_done == Some(id) || migration {
-                let m = os::mon(id);
-                let new = (m, self.active(m));
-                if m != 0 && m != w.desk.0 {
+
+            // Query real desktop GUID even for a cloaked window. Inactivity
+            // changes neither a layout's camera nor its window order.
+            let membership=self.desktops.window(id).ok().filter(|d|self.ordered.contains(&d.id));
+            let w=self.managed.get_mut(&id).unwrap();
+            let was_current=w.desktop_current;
+            if w.pending_move.is_some_and(|(target,deadline)|membership.as_ref().is_some_and(|d|d.id==target)||Instant::now()>=deadline){
+                w.pending_move=None;
+            }
+            let active=membership.as_ref().is_some_and(|d|d.on_current&&d.id==current)&&w.pending_move.is_none();
+            let desktop=membership.as_ref().map(|d|d.id);
+            let changed_desktop=desktop.is_some_and(|d|d!=w.desk.1);
+            if changed_desktop{
+                self.detach(id);
+                let w=self.managed.get_mut(&id).unwrap();
+                // Windows Task View or an explicit Hoek move can change the
+                // actual desktop GUID. Update metadata only, never relocate it
+                // back to the old logical workspace.
+                w.desk.1=desktop.unwrap();
+                if w.delivery.pending(){w.uncertain_geometry=true;}
+                w.delivery.reset();
+            }
+            let w=self.managed.get_mut(&id).unwrap();
+            w.desktop_current=active;
+            if !active{
+                w.recover_minimize=false;
+                // Stale queued operations cannot be cancelled across processes.
+                // Keep proof of the last issued frame for recovery, and never
+                // issue another minimize/restore/position on this desktop.
+                if w.delivery.pending(){w.uncertain_geometry=true;w.delivery.reset();}
+                if self.focus.as_ref().is_some_and(|f|f.id==id){self.focus=None;}
+                continue;
+            }
+
+            // Native monitor migrations are reflected only on the current,
+            // normal desktop. Do not infer them from minimized placeholders.
+            let migration=!w.parked&&!w.floating&&!w.delivery.pending()&&!os::iconic(id)&&!os::zoomed(id)&&os::visible(id)&&os::mon(id)!=w.desk.0;
+            if os::work(w.desk.0).is_none()||drag_done==Some(id)||migration{
+                let m=os::mon(id);
+                if m!=0&&m!=w.desk.0{
                     self.detach(id);
-                    let w = self.managed.get_mut(&id).unwrap();
-                    w.desk = new;
+                    let w=self.managed.get_mut(&id).unwrap();
+                    w.desk=(m,current);
+                    if w.delivery.pending(){w.uncertain_geometry=true;}
                     w.delivery.reset();
-                    w.last_rect = None;
                 }
             }
-            let w = self.managed.get_mut(&id).unwrap();
-            let iconic = os::iconic(id);
-            if w.parked && iconic {
-                w.park_observed = true;
-            }
-            // A failed floating release is kept in the durable journal.
-            // No repeated window mutations while the user is in floating mode.
+            let w=self.managed.get_mut(&id).unwrap();
+            let iconic=os::iconic(id);
+            if w.parked&&iconic{w.park_observed=true;}
             let ours=w.last_rect.is_some_and(|r|os::matches_frame(id,r))
-                 || matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
-            let recover=crate::frame::recover_minimize(self.cfg.layout.prevent_minimize,w.in_layout,w.floating,w.parked,iconic);
-            let suspended = !os::visible(id)
-                || os::cloaked(id)
-                || os::zoomed(id)
-                || (!w.parked && iconic && !recover)
-                || (!iconic && os::fullscreen(id, w.desk.0) && !ours);
-            w.suspended = suspended;
-            if suspended {
+                ||w.issued_rect.is_some_and(|r|os::matches_frame(id,r))
+                ||matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
+            // Preserve ordinary user minima; the explicitly configured
+            // prevent_minimize behavior applies only to a previously current,
+            // still-visible managed nonfloating tile on the SAME native GUID.
+            // A minimized window found when returning to another native
+            // desktop is never treated as a fresh user minimize to recover.
+            w.recover_minimize=self.cfg.layout.prevent_minimize&&before_desktop==Some(current)&&was_current
+                &&!changed_desktop&&w.in_layout&&!w.floating&&!w.parked&&iconic&&os::visible(id)&&!os::cloaked(id);
+            let suspended=!os::visible(id)||os::cloaked(id)||os::zoomed(id)
+                ||(!w.parked&&iconic&&!w.recover_minimize)||(!iconic&&os::fullscreen(id,w.desk.0)&&!ours);
+            w.suspended=suspended;
+            if suspended{
+                if w.delivery.pending(){w.uncertain_geometry=true;}
                 w.delivery.reset();
-                w.last_rect = None;
                 self.detach(id);
-            } else {
+            }else{
                 self.include(id);
             }
         }
-        if discover {
-            for id in os::windows() {
-                self.adopt(id);
-            }
-        }
-        let fg = os::fg();
-        if fg != 0 && !self.managed.contains_key(&fg) {
-            self.adopt(fg);
-        }
-        if let Some(intent) = &self.focus {
-            // A genuine new foreground selection wins; stale focus from before the command must not undo the command.
+        // Discovery/adoption always checks documented membership again.
+        if discover{for id in os::windows(){self.adopt(id);}}
+        let fg=os::fg();
+        if fg!=0&&!self.managed.contains_key(&fg){self.adopt(fg);}
+        if let Some(intent)=&self.focus{
             if crate::ack::end_focus_intent(
-                intent.id,
-                intent.from,
-                fg,
-                foreground_event,
-                self.managed.get(&fg).is_some_and(|w| w.parked),
-            ) {
-                self.focus = None;
-            }
+                intent.id,intent.from,fg,foreground_event,self.managed.get(&fg).is_some_and(|w|w.parked)
+            ){self.focus=None;}
         }
-        if self.focus.is_none() && (self.last_fg != fg || foreground_event) {
-            self.last_fg = fg;
-            if let Some(w) = self.managed.get(&fg) {
-                let desk = w.desk;
-                if w.floating {
-                    self.monitor = os::mon(fg);
-                } else if !w.suspended
-                    && !os::iconic(fg)
-                    && os::visible(fg)
-                    && !os::cloaked(fg)
-                    && (!w.parked || (w.park_observed && foreground_event))
-                {
-                    self.monitor = desk.0;
-                    self.active.insert(desk.0, desk.1);
-                    let w = self.managed.get_mut(&fg).unwrap();
-                    // Leave parked ownership until tile acknowledgement; queued
-                    // restore/minimize may still be pending in the app's input queue.
-                    w.park_observed = false;
+        if self.focus.is_none()&&(self.last_fg!=fg||foreground_event){
+            self.last_fg=fg;
+            if let Some(w)=self.managed.get(&fg).filter(|w|w.desktop_current&&w.desk.1==current){
+                let desk=w.desk;
+                if w.floating{self.monitor=os::mon(fg);}
+                else if !w.suspended&&!os::iconic(fg)&&os::visible(fg)&&!os::cloaked(fg)
+                    &&(!w.parked||(w.park_observed&&foreground_event)){
+                    self.monitor=desk.0;
+                    self.managed.get_mut(&fg).unwrap().park_observed=false;
                     self.include(fg);
-                    if let Some(l) = self.layouts.get_mut(&desk) {
-                        l.focus(key(fg));
-                    }
+                    if let Some(l)=self.layouts.get_mut(&desk){l.focus(key(fg));}
                 }
-            } else if fg != 0 && os::visible(fg) {
-                let m = os::mon(fg);
-                if m != 0 {
-                    self.monitor = m;
-                }
+            }else if fg!=0&&os::visible(fg){
+                let m=os::mon(fg);if m!=0{self.monitor=m;}
             }
         }
         self.reflow();
     }
     fn reflow(&mut self) {
-        let now = Instant::now();
-        let mut failed = Vec::new();
-        let desks: Vec<Desk> = self.layouts.keys().copied().collect();
-        for desk in desks {
-            let Some((area, _)) = os::work(desk.0) else {
-                continue;
-            };
-            let active = self.active(desk.0) == desk.1;
-            let l = self.layouts.get_mut(&desk).unwrap();
-            l.set_gap(os::scaled_gap(desk.0, self.cfg.layout.gap_px));
-            for p in l.placements(area) {
-                let id = p.id.0 as Id;
-                let Some(w) = self.managed.get_mut(&id) else {
-                    continue;
-                };
-                if !w.claimed || self.journal.owns(id)!=Some(true) || !os::visible(id) || os::cloaked(id) || os::zoomed(id) {
-                    continue;
-                }
-                let r = p.rect;
-                let iconic = os::iconic(id);
-                let recover=crate::frame::recover_minimize(self.cfg.layout.prevent_minimize,w.in_layout,w.floating,w.parked,iconic);
-                let target = if active && p.visible && fits(r, area) {
-                    Target::Tile(r)
-                } else {
-                    Target::Park
-                };
-                match target {
-                    Target::Park => {
-                        // An already-iconic nonparked window was minimized by
-                        // the user/OS, not by us. Never write "owned park".
-                        if !w.parked && iconic {
-                            w.delivery.reset();
-                            continue;
-                        }
-                        if !w.parked {
-                            if let Err(e)=self.journal.record_park(id,true){eprintln!("hoek-wm: park journal failed: {e}");failed.push(id);continue;}
-                            w.parked=true;
-                        }
+        let Some(current)=self.current else{return};
+        if self.stopped||self.pending_switch.is_some(){return;}
+        let now=Instant::now();
+        let mut failed=Vec::new();
+        // Native desktops supply visibility. Off-camera parking is confined
+        // to the current native desktop; inactive layouts receive zero Win32
+        // placement/minimize/unpark/foreground requests.
+        let desks:Vec<Desk>=self.layouts.keys().copied().filter(|d|d.1==current).collect();
+        for desk in desks{
+            let Some((area,_))=os::work(desk.0)else{continue};
+            let l=self.layouts.get_mut(&desk).unwrap();
+            l.set_gap(os::scaled_gap(desk.0,self.cfg.layout.gap_px));
+            for p in l.placements(area){
+                let id=p.id.0 as Id;
+                let Some(w)=self.managed.get_mut(&id)else{continue};
+                if !w.claimed||!w.desktop_current||w.pending_move.is_some()||w.desk!=desk||
+                    self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id)||
+                    !os::visible(id)||os::cloaked(id)||os::zoomed(id){continue;}
+                let r=p.rect;let iconic=os::iconic(id);
+                let target=if p.visible&&fits(r,area){Target::Tile(r)}else{Target::Park};
+                match target{
+                    Target::Park=>{
+                        if !w.parked&&iconic{w.recover_minimize=false;w.delivery.reset();continue;}
                         w.unpark_wait=None;
-                        if iconic {
-                            w.park_observed = true;
-                        }
-                        match w.delivery.advance(target, iconic, now) {
-                            Step::Send => {
-                                if self.journal.owns(id)==Some(true){os::park(id);}else{failed.push(id);}
-                            },
-                            Step::GiveUp => failed.push(id),
-                            _ => {}
+                        if iconic&&w.parked{w.park_observed=true;}
+                        match w.delivery.advance(target,iconic,now){
+                            Step::Done=>{w.uncertain_geometry=false;}
+                            Step::Send=>{
+                                let first=!w.parked;
+                                if first{
+                                    if let Err(e)=self.journal.record_park(id,true){eprintln!("hoek-wm: park journal failed: {e}");failed.push(id);continue;}
+                                }
+                                // Journal sync can take time; recheck documented
+                                // current membership and ownership immediately
+                                // before posting the minimize.
+                                if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id)||!os::visible(id)||os::cloaked(id)||os::zoomed(id)||(!w.parked&&os::iconic(id)){
+                                    if first&&self.journal.record_park(id,false).is_err(){failed.push(id);}
+                                    w.delivery.reset();w.desktop_current=false;
+                                    continue;
+                                }
+                                w.parked=true;
+                                os::park(id);
+                            }
+                            Step::GiveUp=>{w.uncertain_geometry=true;failed.push(id);},
+                            Step::Wait=>{}
                         }
                     }
-                    Target::Tile(rect) => {
-                        if !w.parked && iconic && !recover {
-                            w.delivery.reset();
-                            continue;
-                        }
-                        let reversing = w.parked && w.delivery.wanted == Some(Target::Park);
-                        let settled=!w.parked || w.park_observed || w.unpark_wait.is_some_and(|t|now>=t);
-                        let actual = !reversing && settled && !iconic && os::matches_frame(id,rect);
-                        match w.delivery.advance(target, actual, now) {
-                            Step::Done => {
-                                if w.parked {
+                    Target::Tile(rect)=>{
+                        if !w.parked&&iconic&&!w.recover_minimize{w.delivery.reset();continue;}
+                        let reversing=w.parked&&w.delivery.wanted==Some(Target::Park);
+                        let settled=!w.parked||w.park_observed||w.unpark_wait.is_some_and(|t|now>=t);
+                        let actual=!reversing&&settled&&!iconic&&os::matches_frame(id,rect);
+                        match w.delivery.advance(target,actual,now){
+                            Step::Done=>{
+                                if w.parked{
                                     if let Err(e)=self.journal.record_park(id,false){eprintln!("hoek-wm: unpark journal failed: {e}");failed.push(id);continue;}
                                 }
-                                w.unpark_wait=None;
-                                w.parked = false;
-                                w.park_observed = false;
-                                w.last_rect = Some(rect);
+                                w.unpark_wait=None;w.parked=false;w.park_observed=false;
+                                w.last_rect=Some(rect);w.uncertain_geometry=false;w.recover_minimize=false;
                             }
-                            Step::Send => {
+                            Step::Send=>{
                                 if let Err(e)=self.journal.record_tile(id,rect){eprintln!("hoek-wm: tile journal failed: {e}");failed.push(id);continue;}
-                                if self.journal.owns(id)!=Some(true){failed.push(id);continue;}
-                                if w.parked {w.unpark_wait=Some(now+Duration::from_millis(125));}
-                                if w.parked || recover {
+                                if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id){
+                                    w.uncertain_geometry=true;w.delivery.reset();w.desktop_current=false;continue;
+                                }
+                                if (w.parked||w.recover_minimize)&&os::iconic(id)&&!os::zoomed(id)&&!os::cloaked(id)&&on_current(&self.desktops,self.current,id){
+                                    w.unpark_wait=Some(now+Duration::from_millis(125));
+                                    // Own off-camera minimize, or a fresh
+                                    // active-owned tile minimize explicitly
+                                    // opted out by prevent_minimize.
                                     os::unpark(id);
                                 }
-                                if !iconic && self.journal.owns(id)==Some(true) && os::position(id, rect) {
-                                    w.moved = true;
+                                if !os::iconic(id)&&!os::zoomed(id)&&self.journal.owns(id)==Some(true)&&on_current(&self.desktops,self.current,id){
+                                    w.issued_rect=Some(rect);
+                                    if os::position(id,rect){w.moved=true;}
                                 }
                             }
-                            Step::GiveUp => failed.push(id),
-                            Step::Wait => {}
+                            Step::GiveUp=>{w.uncertain_geometry=true;failed.push(id);},
+                            Step::Wait=>{}
                         }
                     }
                 }
             }
         }
-        if !failed.is_empty() {
-            for &id in &failed {
+        if !failed.is_empty(){
+            for &id in &failed{
                 self.detach(id);
                 if let Some(w)=self.managed.get_mut(&id){w.floating=true;}
                 if self.focus.as_ref().is_some_and(|f|f.id==id){self.focus=None;}
@@ -528,12 +665,9 @@ impl Manager {
         }
         self.deliver_focus();
     }
-    pub fn needs_ack(&self) -> bool {
-        self.focus.is_some()
-            || self
-                .managed
-                .values()
-                .any(|w| w.in_layout && w.delivery.pending() && os::work(w.desk.0).is_some())
+    pub fn needs_ack(&self)->bool{
+        self.pending_switch.is_some()||self.focus.is_some()||
+            self.managed.values().any(|w|w.pending_move.is_some()||(w.desktop_current&&w.in_layout&&w.delivery.pending()&&os::work(w.desk.0).is_some()))
     }
     fn deliver_focus(&mut self) {
         let Some(f) = &mut self.focus else { return };
@@ -543,7 +677,8 @@ impl Manager {
             || !self
                 .managed
                 .get(&f.id)
-                .is_some_and(|w| w.in_layout && !w.suspended && !w.floating)
+                .is_some_and(|w| w.desktop_current && Some(w.desk.1)==self.current && w.in_layout && !w.suspended && !w.floating)
+            || !on_current(&self.desktops,self.current,f.id)
         {
             self.focus = None;
             return;
@@ -552,7 +687,7 @@ impl Manager {
             return;
         }
         match f.delivery.advance(f.id, false, now) {
-            Step::Send => if self.journal.owns(f.id)==Some(true){os::activate(f.id);}else{self.focus=None;},
+            Step::Send => if self.journal.owns(f.id)==Some(true)&&on_current(&self.desktops,self.current,f.id){os::activate(f.id);}else{self.focus=None;},
             Step::GiveUp => self.focus = None,
             _ => {}
         }
@@ -571,101 +706,138 @@ impl Manager {
         self.deliver_focus();
     }
     pub fn action(&mut self, action: &str) {
-        let mut desk = (self.monitor, self.active(self.monitor));
-        if action == "terminal" {
-            self.terminal.open(&self.cfg);
+        if action=="terminal"{self.terminal.open(&self.cfg);return;}
+        if action=="launcher"{
+            if let Ok(exe)=std::env::current_exe(){
+                let mut cmd=Command::new(exe.with_file_name("hoek-launcher.exe"));
+                if let Some(p)=&self.config_path{cmd.arg("--config").arg(p);}
+                if let Err(e)=cmd.spawn(){eprintln!("hoek-wm: cannot launch hoek-launcher.exe: {e}");}
+            }
             return;
         }
-        if action == "launcher" {
-            if let Ok(exe) = std::env::current_exe() {
-                let mut cmd = Command::new(exe.with_file_name("hoek-launcher.exe"));
-                if let Some(p) = &self.config_path {
-                    cmd.arg("--config").arg(p);
+        self.refresh_snapshot();
+        let Some(current)=self.current else{
+            eprintln!("hoek-wm: native desktop unavailable; use Windows Win+Tab");
+            return;
+        };
+        let num=|s:&str|s.parse::<u8>().ok().filter(|n|(1..=9).contains(n));
+        if let Some(n)=action.strip_prefix("workspace-").and_then(num){
+            // A real native switch, including actual creation requested by
+            // this explicit workspace action. No fake visibility transition.
+            self.focus=None;
+            match self.desktops.switch_slot(n){
+                Ok(snapshot)=>{
+                    let target=snapshot.ordered.get(n as usize-1).copied();
+                    self.apply_snapshot(snapshot);
+                    if let Some(target)=target.filter(|&target|Some(target)!=self.current){
+                        self.pending_switch=Some((target,Instant::now()+Duration::from_secs(2)));
+                    }else{self.pending_switch=None;}
+                    self.reconcile(true,true,None);
                 }
-                if let Err(e) = cmd.spawn() {
-                    eprintln!("hoek-wm: cannot launch hoek-launcher.exe: {e}");
+                Err(e)=>{
+                    // A timed-out confirmation is not proof Explorer did not
+                    // receive the switch. Pause until re-observed, never emulate.
+                    eprintln!("hoek-wm: native desktop switch failed ({e}); use Windows Win+Tab");
+                    self.refresh_snapshot();
+                    if let Some(target)=self.ordered.get(n as usize-1).copied().filter(|&t|Some(t)!=self.current){
+                        self.pending_switch=Some((target,Instant::now()+Duration::from_secs(2)));
+                    }
+                    super::native::wake_reflow();
                 }
             }
             return;
         }
-        let fg = os::fg();
-        if let Some(w) = self.managed.get(&fg) {
-            if !w.parked && self.active(w.desk.0) == w.desk.1 {
-                self.monitor = w.desk.0;
-                desk = w.desk;
+        if self.pending_switch.is_some(){return;}
+        let fg=os::fg();
+        let Some(mut desk)=self.current_desk(self.monitor) else{return};
+        if let Some(w)=self.managed.get(&fg){
+            if w.desktop_current&&!w.parked&&w.desk.1==current&&on_current(&self.desktops,self.current,fg){
+                self.monitor=w.desk.0;desk=w.desk;
             }
         }
-        if action == "toggle-float" {
-            let Some(w) = self.managed.get(&fg) else {
+        if let Some(n)=action.strip_prefix("send-to-workspace-").and_then(num){
+            if !self.managed.get(&fg).is_some_and(|w|w.desktop_current&&w.in_layout&&!w.parked&&!w.suspended&&w.pending_move.is_none())
+                ||self.journal.owns(fg)!=Some(true)||!on_current(&self.desktops,self.current,fg){
                 return;
+            }
+            let target=match self.desktops.ensure_slot(n){
+                Ok(id)=>id,
+                Err(e)=>{eprintln!("hoek-wm: cannot access native desktop {n}: {e}");return;}
             };
-            if !w.floating {
+            // Creating a missing real desktop did not switch it. Revalidate
+            // selected HWND and exact durable owner immediately before COM.
+            if target==current||!on_current(&self.desktops,self.current,fg)||os::fg()!=fg{return;}
+            let journal=&self.journal;
+            let result=self.desktops.move_to_checked(fg,target,||journal.owns(fg)==Some(true)&&os::fg()==fg);
+            match result{
+                Ok(())=>{
+                    if let Some(w)=self.managed.get_mut(&fg){
+                        if w.delivery.pending(){w.uncertain_geometry=true;}
+                        w.delivery.reset();w.desktop_current=false;
+                        w.pending_move=Some((target,Instant::now()+Duration::from_secs(2)));
+                    }
+                    self.focus=None;
+                    // Don't focus the destination or activate a different
+                    // desktop. Explorer determines foreground on this one.
+                    self.reconcile(true,true,None);
+                }
+                Err(e)=>{
+                    eprintln!("hoek-wm: native move failed: {e}; no artificial workspace move");
+                    // Failure may mean an uncertain native acknowledgement;
+                    // avoid fighting Explorer until membership is observed.
+                    if let Some(w)=self.managed.get_mut(&fg){
+                        if w.delivery.pending(){w.uncertain_geometry=true;}
+                        w.delivery.reset();w.desktop_current=false;
+                        w.pending_move=Some((target,Instant::now()+Duration::from_secs(2)));
+                    }
+                    self.focus=None;
+                    super::native::wake_reflow();
+                }
+            }
+            return;
+        }
+        if action=="toggle-float"{
+            let Some(w)=self.managed.get(&fg)else{return};
+            if !w.desktop_current||w.desk.1!=current||!on_current(&self.desktops,self.current,fg){return;}
+            if !w.floating{
                 self.detach(fg);
                 self.managed.get_mut(&fg).unwrap().floating=true;
                 self.release_many(&[fg]);
-            } else if !w.claimed && os::eligible(fg) {
+            }else if !w.claimed&&os::eligible(fg)&&on_current(&self.desktops,self.current,fg){
                 let Some(p)=os::snapshot(fg)else{return};
-                let m=os::mon(fg);let d=(m,self.active(m));let pid=os::pid(fg);
-                if let Err(e)=self.journal.claim(fg,pid,p){eprintln!("hoek-wm: cannot reclaim float: {e}");return}
+                let m=os::mon(fg);let Some(d)=self.current_desk(m)else{return};let pid=os::pid(fg);
+                let outer=os::bounds(fg);
+                if let Err(e)=self.journal.claim(fg,pid,p){eprintln!("hoek-wm: cannot reclaim float: {e}");return;}
                 let w=self.managed.get_mut(&fg).unwrap();
-                w.pid=pid;w.original=p;w.desk=d;w.claimed=true;w.release_blocked=false;w.floating=false;
+                w.pid=pid;w.original=p;w.original_outer=outer;w.desk=d;w.claimed=true;w.release_blocked=false;w.floating=false;
+                w.desktop_current=on_current(&self.desktops,self.current,fg);
+                if !w.desktop_current{
+                    if self.journal.forget(fg).is_ok(){w.claimed=false;w.floating=true;}else{w.release_blocked=true;}
+                    return;
+                }
                 if self.set_corner(fg){self.include(fg);}
                 else{self.managed.get_mut(&fg).unwrap().floating=true;self.release_many(&[fg]);}
             }
-            self.reflow();
-            return;
+            self.reflow();return;
         }
-        let num = |s: &str| s.parse::<u8>().ok().filter(|n| (1..=9).contains(n));
-        if let Some(n) = action.strip_prefix("workspace-").and_then(num) {
-            self.ensure_through(desk.0,n);
-            self.last_fg = fg;
-            self.active.insert(desk.0, n);
-            self.reflow();
-            self.request_focus((desk.0, n), fg);
-            return;
-        }
-        if let Some(n) = action.strip_prefix("send-to-workspace-").and_then(num) {
-            if n == desk.1 || !self.managed.get(&fg).is_some_and(|w| w.in_layout) {
-                return;
-            }
-            self.ensure_through(desk.0,n);
-            self.detach(fg);
-            self.managed.get_mut(&fg).unwrap().desk = (desk.0, n);
-            self.include(fg);
-            self.last_fg = fg;
-            self.reflow();
-            self.request_focus(desk, fg);
-            return;
-        }
-        let dir = |s: &str| match s {
-            "left" => Some(Direction::Left),
-            "right" => Some(Direction::Right),
-            "up" => Some(Direction::Up),
-            "down" => Some(Direction::Down),
-            _ => None,
+        let dir=|s:&str|match s{
+            "left"=>Some(Direction::Left),"right"=>Some(Direction::Right),"up"=>Some(Direction::Up),"down"=>Some(Direction::Down),_=>None,
         };
-        let Some((area, _)) = os::work(desk.0) else {
-            return;
-        };
-        let l = self.layout(desk);
-        let mut focus = false;
-        if let Some(d) = action.strip_prefix("focus-").and_then(dir) {
-            focus = l.focus_direction(d).is_some();
-        } else if let Some(d) = action.strip_prefix("move-").and_then(dir) {
-            focus = l.move_focused(d);
-        } else if let Some(d) = action.strip_prefix("stack-").and_then(dir) {
-            focus = l.stack_focused(d);
-        } else if action == "unstack" {
-            focus = l.unstack_focused();
-        } else if action == "grow" || action == "shrink" {
-            let step = (area.width / 12).max(1);
-            l.resize_focused(if action == "grow" { step } else { -step }, area);
+        let Some((area,_))=os::work(desk.0)else{return};
+        let l=self.layout(desk);
+        let mut focus=false;
+        if let Some(d)=action.strip_prefix("focus-").and_then(dir){focus=l.focus_direction(d).is_some();}
+        else if let Some(d)=action.strip_prefix("move-").and_then(dir){focus=l.move_focused(d);}
+        else if let Some(d)=action.strip_prefix("stack-").and_then(dir){focus=l.stack_focused(d);}
+        else if action=="unstack"{focus=l.unstack_focused();}
+        else if action=="grow"||action=="shrink"{
+            let step=(area.width/12).max(1);
+            l.resize_focused(if action=="grow"{step}else{-step},area);
         }
         self.reflow();
-        if focus {
-            self.request_focus(desk, fg);
-        }
+        if focus{self.request_focus(desk,fg);}
     }
+
 }
 impl Drop for Manager {
     fn drop(&mut self) {

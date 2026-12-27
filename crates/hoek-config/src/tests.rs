@@ -419,3 +419,91 @@ fn launcher_new_stock_migrates_prior_sample_only_and_preserves_custom_chords() {
     assert!(custom_launcher.fallback_binding(&binding).is_none());
     assert_eq!(launcher_key(&Config::from_toml("[hotkeys.bindings]\nlauncher=''").unwrap()), None);
 }
+
+#[test]
+fn logical_keyboard_profiles_are_opt_in_with_distinct_keys_and_native_exit() {
+    assert_eq!(Config::default().hotkeys.profile, KeyboardProfile::Stock);
+    assert!(!Config::default().bindings().unwrap().iter().any(Binding::is_logical));
+    for (name, profile) in [("hoek_mod",KeyboardProfile::HoekMod),("f24_mod",KeyboardProfile::F24Mod)] {
+        let c = Config::from_toml(&format!("[hotkeys]\nprofile='{name}'")).unwrap();
+        assert_eq!(c.hotkeys.profile,profile);
+        let b = c.bindings().unwrap();
+        assert_eq!(b.len(),35);
+        assert_eq!(b.iter().map(|b|(b.modifiers,b.vk)).collect::<HashSet<_>>().len(),35);
+        assert_eq!(b.iter().filter(|b|b.is_logical()).count(),34);
+        let lookup = |action:&str| b.iter().find(|b|b.action==action).unwrap();
+        for (action, mods, vk) in [
+            ("focus-left", MOD_HOEK, 0x25), ("focus-down", MOD_HOEK, 0x28),
+            ("move-left", MOD_HOEK|4, 0x25), ("move-down", MOD_HOEK|4, 0x28),
+            ("launcher", MOD_HOEK, u32::from(b'D')), ("terminal", MOD_HOEK, 0x0d),
+            ("workspace-9", MOD_HOEK, u32::from(b'9')),
+            ("send-to-workspace-9", MOD_HOEK, 0x78),
+            ("quit", 7, u32::from(b'Q')),
+        ] {
+            assert_eq!((lookup(action).modifiers,lookup(action).vk),(mods,vk));
+        }
+        assert!(c.fallback_binding(lookup("launcher")).is_none());
+        for (action, vk) in [
+            ("focus-left",u32::from(b'H')), ("workspace-9",u32::from(b'9')),
+            ("launcher",0x20), ("terminal",0x0d), ("move-left",0x25),
+            ("send-to-workspace-9",0x78),
+        ] {
+            assert_eq!(c.logical_fallback_binding(lookup(action)),Some(Binding{action:action.into(),modifiers:11,vk}));
+        }
+        assert!(c.logical_fallback_binding(lookup("quit")).is_none());
+    }
+}
+
+#[test]
+fn logical_profile_sample_switch_and_custom_overrides_preserve_choices() {
+    let source=include_str!("../config.example.toml");
+    let stock=Config::from_toml(source).unwrap();
+    let logical=Config::from_toml(&source.replace(r#"profile = "stock""#,r#"profile = "hoek_mod""#)).unwrap();
+    assert_eq!(logical.hotkeys.bindings,stock.hotkeys.bindings); // unchanged raw TOML overrides
+    assert_eq!(logical.bindings().unwrap(),Config::from_toml("[hotkeys]\nprofile='hoek_mod'").unwrap().bindings().unwrap());
+    let custom=Config::from_toml("[hotkeys]\nprofile='hoek_mod'\n[hotkeys.bindings]\nlauncher='Win+Shift+D'\nfocus-left='Hoek+Home'\nquit='Ctrl+Alt+Shift+F11'").unwrap();
+    let b=custom.bindings().unwrap();
+    let lookup=|action:&str|b.iter().find(|b|b.action==action).unwrap();
+    assert_eq!((lookup("launcher").modifiers,lookup("launcher").vk),(12,u32::from(b'D')));
+    assert_eq!((lookup("focus-left").modifiers,lookup("focus-left").vk),(MOD_HOEK,0x24));
+    assert!(custom.logical_fallback_binding(lookup("focus-left")).is_none());
+    assert_eq!((lookup("quit").modifiers,lookup("quit").vk),(7,0x7a));
+    let legacy=Config::from_toml("[hotkeys]\nprofile='f24_mod'\nmod='Ctrl+Alt'").unwrap();
+    let b=legacy.bindings().unwrap();
+    let launch=b.iter().find(|b|b.action=="launcher").unwrap();
+    assert_eq!(legacy.logical_fallback_binding(launch).unwrap().modifiers,3);
+}
+
+#[test]
+fn invalid_logical_profiles_and_unsafe_quit_are_rejected() {
+    for s in [
+        "[hotkeys]\nprofile='unknown'",
+        "[hotkeys]\nmod='Hoek'",
+        "[hotkeys.bindings]\nlauncher='Hoek+D'",
+        "[hotkeys]\nprofile='hoek_mod'\n[hotkeys.bindings]\nlauncher='Hoek+Win+D'",
+        "[hotkeys]\nprofile='hoek_mod'\n[hotkeys.bindings]\nlauncher='Hoek+Left'",
+        "[hotkeys]\nprofile='hoek_mod'\n[hotkeys.bindings]\nquit='Hoek+Q'",
+        "[hotkeys]\nprofile='hoek_mod'\n[hotkeys.bindings]\nquit='Win+Q'",
+        "[hotkeys]\nprofile='f24_mod'\n[hotkeys.bindings]\nquit='Ctrl+F24'",
+        "[hotkeys]\nprofile='f24_mod'\n[hotkeys.bindings]\nlauncher='Hoek+F24'",
+    ] {
+        assert!(Config::from_toml(s).is_err(),"unexpected acceptance: {s}");
+    }
+    let stock=Config::default();
+    assert!(stock.logical_fallback_binding(&Binding{action:"launcher".into(),modifiers:MOD_HOEK,vk:u32::from(b'D')}).is_none());
+}
+
+#[test]
+fn native_workspace_backend_is_default_and_no_artificial_fallback_is_configurable() {
+    assert_eq!(Config::default().desktop.workspace_backend, WorkspaceBackend::Native);
+    let prior=Config::from_toml("[panel]\nenabled=true\n[desktop]\nreplace_taskbar=true\ntaskbar_mode='hide'").unwrap();
+    assert_eq!(prior.desktop.workspace_backend, WorkspaceBackend::Native);
+    assert!(prior.desktop.replace_taskbar);
+    assert_eq!(prior.desktop.taskbar_mode, TaskbarMode::Hide);
+    let explicit=Config::from_toml("[desktop]\nworkspace_backend='native'").unwrap();
+    assert_eq!(explicit.desktop.workspace_backend, WorkspaceBackend::Native);
+    assert!(!explicit.desktop.replace_taskbar);
+    for invalid in ["legacy","auto","artificial","unknown",""] {
+        assert!(Config::from_toml(&format!("[desktop]\nworkspace_backend='{invalid}'")).is_err());
+    }
+}

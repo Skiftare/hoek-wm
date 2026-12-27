@@ -45,9 +45,11 @@ pub fn action_at(w:f32,h:f32,x:f32,y:f32)->Hot {
     else {Hot::None}
 }
 pub fn workspace_slot(w:f32,h:f32, count:Option<u8>)->Option<Box2> {
+    // No status publication means no fabricated workspace strip.
+    let count=count?;
     let left=menu(w,h).right+8.;
     let max_right=deactivate_button(w,h).map_or(w-8.,|(b,_)|b.left-10.);
-    let desired=if w>=850. {f32::from(count.unwrap_or(1))*25.} else {72.};
+    let desired=if w>=850. {f32::from(count)*25.} else {72.};
     let right=(left+desired.max(72.)).min(max_right);
     if right-left>=58. {Some(control(left,right,h))} else {None}
 }
@@ -82,13 +84,48 @@ pub fn fit_title(title:&str,width:f32)->String {
     if sanitized.chars().count()<=max_count {sanitized}
     else {sanitized.chars().take(max_count.saturating_sub(1)).chain(Some('…')).collect()}
 }
-/// Decode published scalar IPC values, rejecting an inconsistent snapshot
-/// during the controller's sequential property updates.
-pub fn workspace_status(active:usize, count:usize)->(Option<u8>,Option<u8>) {
-    let active=(1..=9).contains(&active).then_some(active as u8);
-    let count=(1..=9).contains(&count).then_some(count as u8)
-        .filter(|n| active.is_some_and(|a| a<=*n));
-    (active,count)
+/// The native desktop catalog is the only supported source. Never infer
+/// a native catalog from older Hoek high-water slots or missing IPC values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceView {
+    Unknown,
+    NativePending,
+    NativeUnavailable,
+    Native { active: usize, count: usize },
+}
+impl WorkspaceView {
+    pub fn from_ipc(backend:usize, active:usize, count:usize)->Self {
+        match backend {
+            2 if (1..=256).contains(&count) && (1..=count).contains(&active) =>
+                Self::Native {active,count},
+            2=>Self::NativePending,
+            3=>Self::NativeUnavailable,
+            _=>Self::Unknown,
+        }
+    }
+    pub fn geometry_count(self)->Option<u8> {
+        match self {
+            Self::Unknown=>None,
+            Self::Native {count,..} if count<=9=>Some(count as u8),
+            // Compact label for large real catalogues or pending/unavailable
+            // native status.
+            _=>Some(1),
+        }
+    }
+    pub fn pills(self)->Option<(usize,usize)> {
+        match self {
+            Self::Native{active,count} if count<=9=>Some((active,count)),
+            _=>None,
+        }
+    }
+    pub fn compact(self)->Option<String> {
+        match self {
+            Self::Unknown=>None,
+            Self::NativePending=>Some("VD ...".into()),
+            Self::NativeUnavailable=>Some("VD N/A".into()),
+            Self::Native{active,count}=>Some(format!("D {active}/{count}")),
+        }
+    }
 }
 pub fn managed_count(encoded:usize)->Option<usize>{ encoded.checked_sub(1) }
 pub fn matches_focused_pid(published:usize, observed:u32)->bool {
@@ -108,16 +145,33 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_inconsistent_or_invalid_controller_snapshot() {
-        assert_eq!(workspace_status(2,9),(Some(2),Some(9)));
-        assert_eq!(workspace_status(9,2),(Some(9),None));
-        assert_eq!(workspace_status(0,9),(None,None));
-        assert_eq!(workspace_status(10,10),(None,None));
+        use WorkspaceView::*;
+        assert_eq!(WorkspaceView::from_ipc(1,2,9),Unknown);
+        assert_eq!(WorkspaceView::from_ipc(1,9,2),Unknown);
+        assert_eq!(WorkspaceView::from_ipc(0,2,9),Unknown);
+        assert_eq!(WorkspaceView::from_ipc(2,0,9),NativePending);
+        assert_eq!(WorkspaceView::from_ipc(2,9,2),NativePending);
+        assert_eq!(WorkspaceView::from_ipc(3,1,1),NativeUnavailable);
+        assert_eq!(WorkspaceView::from_ipc(2,256,256),Native{active:256,count:256});
+        assert_eq!(WorkspaceView::from_ipc(2,257,257),NativePending);
         assert_eq!(managed_count(0),None);
         assert_eq!(managed_count(1),Some(0));
         assert_eq!(managed_count(5),Some(4));
         assert!(matches_focused_pid(42,42));
         assert!(!matches_focused_pid(42,43));
         assert!(!matches_focused_pid(0,0));
+    }
+    #[test]
+    fn workspace_catalogues_do_not_fabricate_indicators() {
+        let native=WorkspaceView::from_ipc(2,4,12);
+        assert_eq!(native.pills(),None);
+        assert_eq!(native.compact().as_deref(),Some("D 4/12"));
+        assert_eq!(native.geometry_count(),Some(1));
+        assert_eq!(WorkspaceView::from_ipc(2,1,3).pills(),Some((1,3)));
+        assert_eq!(WorkspaceView::from_ipc(1,1,3).pills(),None);
+        assert_eq!(WorkspaceView::NativeUnavailable.pills(),None);
+        assert_eq!(WorkspaceView::Unknown.geometry_count(),None);
+        assert!(workspace_slot(1280.,38.,None).is_none());
     }
     #[test]
     fn nine_created_workspace_indicators_fit_wide_panel() {

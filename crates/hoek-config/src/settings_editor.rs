@@ -3,7 +3,7 @@
 //! TOML syntax/trivia are retained by toml_edit rather than reserialization.
 //! External editors that ignore locks can still race a filesystem rename,
 //! so recheck the file immediately before atomic replacement.
-use crate::{default_path, Config, ConfigError, Edge, TaskbarMode, Wallpaper};
+use crate::{default_path, Config, ConfigError, Edge, KeyboardProfile, TaskbarMode, Wallpaper};
 use std::io::{self, Read, Write};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ pub struct DesktopSettings {
     pub replace_taskbar: bool,
     pub taskbar_mode: TaskbarMode,
     pub wallpaper: Wallpaper,
+    pub keyboard_profile: KeyboardProfile,
 }
 
 impl From<&Config> for DesktopSettings {
@@ -29,6 +30,7 @@ impl From<&Config> for DesktopSettings {
             replace_taskbar: c.desktop.replace_taskbar,
             taskbar_mode: c.desktop.taskbar_mode,
             wallpaper: c.desktop.wallpaper,
+            keyboard_profile: c.hotkeys.profile,
         }
     }
 }
@@ -136,6 +138,7 @@ impl SettingsEditor {
         desired.desktop.replace_taskbar = settings.replace_taskbar;
         desired.desktop.taskbar_mode = settings.taskbar_mode;
         desired.desktop.wallpaper = settings.wallpaper;
+        desired.hotkeys.profile = settings.keyboard_profile;
         desired.validate()?;
 
         let source = self.original.as_deref().map(|bytes| std::str::from_utf8(bytes))
@@ -171,15 +174,31 @@ impl SettingsEditor {
             }.into())?;
         }
 
+        if previous.keyboard_profile != settings.keyboard_profile {
+            set_value(&mut doc, &["hotkeys"], "profile", match settings.keyboard_profile {
+                KeyboardProfile::Stock => "stock",
+                KeyboardProfile::HoekMod => "hoek_mod",
+                KeyboardProfile::F24Mod => "f24_mod",
+            }.into())?;
+        }
+
         // Adding a schema marker to a very old exact stock config can
         // suppress implicit navigation/launcher migration. Preserve effective
         // bindings by materializing only the demonstrated migrated values.
         let mut text = formatted(&doc, had_bom);
-        let mut updated = Config::from_toml(&text)?;
+        // Inspect the candidate before validation: selecting a logical profile
+        // together with a new schema marker can otherwise make an old stock
+        // quit chord appear custom/native-Win until the known migration is
+        // materialized. Final validation below remains mandatory before write.
+        let mut updated: Config = toml::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| error(format!("Cannot inspect edited TOML: {e}")))?;
+        updated.hotkeys.migrate_legacy_navigation(&text);
+        updated.appearance.migrate_legacy_palette();
         if updated.hotkeys != desired.hotkeys {
             let mut unrelated = updated.clone();
             unrelated.hotkeys = desired.hotkeys.clone();
             if unrelated != desired || updated.hotkeys.modifier != desired.hotkeys.modifier
+                || updated.hotkeys.profile != desired.hotkeys.profile
                 || updated.hotkeys.bindings.len() != desired.hotkeys.bindings.len()
             {
                 return Err(error("Settings Apply would change an unrelated configuration value; edit manually"));
@@ -206,8 +225,8 @@ impl SettingsEditor {
                 set_value(&mut doc, &["hotkeys","bindings"], name, value.as_str().into())?;
             }
             text = formatted(&doc, had_bom);
-            updated = Config::from_toml(&text)?;
         }
+        let updated = Config::from_toml(&text)?;
         if updated != desired {
             return Err(error("Settings Apply would change an unrelated configuration value; edit manually"));
         }
@@ -421,5 +440,72 @@ mod taskbar_mode_tests {
         editor.apply(value).unwrap();
         assert_eq!(editor.config.bindings().unwrap(), bindings);
         assert!(fs::read_to_string(&p).unwrap().contains(r#"launcher = "Win+D""#));
+    }
+}
+
+#[cfg(test)]
+mod profile_settings_tests {
+    use super::*;
+    #[test]
+    fn explicit_profile_selection_preserves_toml_and_can_revert() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let text = include_str!("../config.example.toml");
+        fs::write(&p, text).unwrap();
+        let mut editor = SettingsEditor::open(Some(&p)).unwrap();
+        let stock = editor.config.bindings().unwrap();
+        assert_eq!(editor.settings().keyboard_profile, KeyboardProfile::Stock);
+        assert_eq!(editor.config.desktop.workspace_backend, crate::WorkspaceBackend::Native);
+        assert_eq!(fs::read_to_string(&p).unwrap(), text);
+        let mut value = editor.settings();
+        value.keyboard_profile = KeyboardProfile::F24Mod;
+        editor.apply(value).unwrap();
+        let changed = fs::read_to_string(&p).unwrap();
+        assert!(changed.contains("# Explicit keyboard profile"));
+        assert!(changed.contains("# Native Windows desktops"));
+        assert!(changed.contains(r#"focus-left = "Win+Left""#));
+        assert_eq!(editor.settings(), value);
+        assert!(editor.config.bindings().unwrap().iter().any(|b| b.action == "focus-left" && b.is_logical()));
+        value.keyboard_profile = KeyboardProfile::Stock;
+        editor.apply(value).unwrap();
+        assert_eq!(editor.config.bindings().unwrap(), stock);
+    }
+
+    #[test]
+    fn logical_profile_and_new_taskbar_markers_preserve_prior_stock_migration() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let source = include_str!("../config.example.toml")
+            .lines().filter(|l| !l.starts_with("taskbar_mode =") && !l.starts_with("replace_taskbar =")).collect::<Vec<_>>().join("\n")
+            .replace(r#"launcher = "Win+D""#, r#"launcher = "Mod+Space""#)
+            .replace(r#"focus-left = "Win+Left""#, r#"focus-left = "Mod+H""#)
+            .replace(r#"focus-right = "Win+Right""#, r#"focus-right = "Mod+L""#)
+            .replace(r#"focus-up = "Win+Up""#, r#"focus-up = "Mod+K""#)
+            .replace(r#"focus-down = "Win+Down""#, r#"focus-down = "Mod+J""#)
+            .replace(r#"workspace-1 = "Win+1""#, r#"workspace-1 = "Mod+1""#);
+        fs::write(&p, source).unwrap();
+        let mut editor = SettingsEditor::open(Some(&p)).unwrap();
+        let mut value = editor.settings();
+        value.keyboard_profile=KeyboardProfile::HoekMod;
+        value.panel_enabled=true;
+        value.replace_taskbar=true;
+        value.taskbar_mode=TaskbarMode::Hide;
+        editor.apply(value).unwrap();
+        let bindings=editor.config.bindings().unwrap();
+        assert_eq!(bindings, Config::from_toml("[hotkeys]\nprofile='hoek_mod'").unwrap().bindings().unwrap());
+        assert_eq!(editor.config.desktop.taskbar_mode,TaskbarMode::Hide);
+    }
+
+    #[test]
+    fn invalid_switch_with_custom_win_quit_does_not_write() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let source = "# custom profile\n[hotkeys.bindings]\nquit = 'Win+Q'\nlauncher = 'Mod+F10'\n";
+        fs::write(&p, source).unwrap();
+        let mut editor = SettingsEditor::open(Some(&p)).unwrap();
+        let mut value = editor.settings();
+        value.keyboard_profile = KeyboardProfile::HoekMod;
+        assert!(editor.apply(value).unwrap_err().to_string().contains("emergency quit"));
+        assert_eq!(fs::read_to_string(&p).unwrap(), source);
     }
 }

@@ -1,6 +1,6 @@
 // Direct2D owns one HWND render target on the UI thread; DirectWrite handles text.
 // The DEFAULT target permits OS-selected acceleration and software fallback under RDP.
-use crate::layout::{deactivate_button,fit_title,menu,status_slots,window_slot,workspace_slot,Box2,Hot};
+use crate::layout::{deactivate_button,fit_title,menu,status_slots,window_slot,workspace_slot,Box2,Hot,WorkspaceView};
 use hoek_config::Config;
 use std::{
     mem::zeroed,
@@ -161,8 +161,7 @@ impl Renderer {
         size: (u32, u32),
         dpi: u32,
         cfg: &Config,
-        workspace: Option<u8>,
-        workspace_count:Option<u8>,
+        workspace: WorkspaceView,
         managed_count: Option<usize>,
         focused_title:Option<&str>,
         clock: &str,
@@ -295,6 +294,7 @@ impl Renderer {
                 &rule,
             );
             let button = menu(width, height);
+            let workspace_count=workspace.geometry_count();
             let ws_slot = workspace_slot(width, height,workspace_count);
             let mid = height / 2.;
             // Original Hoek mark: two angular strokes, drawn as native geometry.
@@ -330,25 +330,28 @@ impl Renderer {
                     label("HOEK", 30., 86., &fg, true);
                 }
             }
-            if let (Some(slot), Some(n)) = (ws_slot, workspace) {
+            if let Some(slot)=ws_slot {
                 divider(slot.left-5.);
-                if let Some(count)=workspace_count.filter(|c|*c>=n && slot.right-slot.left>=f32::from(*c)*25.) {
-                    // Only created slots are shown; no occupied/empty claim.
+                if let Some((active,count))=workspace.pills()
+                    .filter(|(_,count)|slot.right-slot.left>=(*count as f32)*25.) {
+                    // Natively enumerated Windows desktop order. No occupancy claim.
                     for i in 1..=count {
-                        let left=slot.left+f32::from(i-1)*25.;
+                        let left=slot.left+(i-1) as f32*25.;
                         let chip=Box2 {left:left+1.,right:left+23.,top:slot.top,bottom:slot.bottom};
-                        if i==n {
+                        if i==active {
                             tile(chip,&surface,&rule);
                             fill(Box2 {left:chip.left+1.,right:chip.right-1.,top:chip.bottom-2.,bottom:chip.bottom},&accent);
                         }
-                        label(&i.to_string(),chip.left,chip.right,if i==n {&fg}else{&muted},i==n);
+                        label(&format!("D{i}"),chip.left,chip.right,if i==active {&fg}else{&muted},i==active);
                     }
-                } else {
+                } else if let Some(text)=workspace.compact() {
+                    let available=matches!(workspace,WorkspaceView::Native{..});
                     tile(slot,&surface,&rule);
-                    fill(Box2 {left:slot.left,top:slot.top+2.,right:slot.left+2.,bottom:slot.bottom-2.},&accent);
-                    let text=if let Some(c)=workspace_count {format!("WS  {}/{}",n,c)}
-                        else {format!("WS  {:02}",n)};
-                    label(&text,slot.left+4.,slot.right,&fg,true);
+                    if available {
+                        fill(Box2 {left:slot.left,top:slot.top+2.,right:slot.left+2.,bottom:slot.bottom-2.},&accent);
+                    }
+                    // Pending or unsupported is a neutral status, never a fake control.
+                    label(&text,slot.left+3.,slot.right,if available{&fg}else{&muted},available);
                 }
             }
             // Left launcher: neutral graphite rather than a saturated colored rectangle.

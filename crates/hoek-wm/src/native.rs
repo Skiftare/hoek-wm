@@ -14,6 +14,7 @@ use windows_sys::Win32::{
     System::{
         Console::*,
         LibraryLoader::GetModuleHandleW,
+        RemoteDesktop::{WTSRegisterSessionNotification,WTSUnRegisterSessionNotification,NOTIFY_FOR_THIS_SESSION},
         Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     },
     UI::{
@@ -28,6 +29,8 @@ const QUIT: u32 = WM_APP + 22;
 const SYNC: u32 = 1;
 const DISCOVER: u32 = 2;
 const FOCUS: u32 = 4;
+const INPUT_DESKTOP:u32=8;
+const INPUT_SESSION_LOST:u32=WM_APP+33;
 static CTRL: AtomicUsize = AtomicUsize::new(0);
 static DIRTY: AtomicU32 = AtomicU32::new(0);
 static DRAG_END: AtomicUsize = AtomicUsize::new(0);
@@ -52,10 +55,11 @@ unsafe extern "system" fn changed(
     child: i32,
     _: u32,
     _: u32,
-) {
-    if h.is_null() {
-        return;
+){
+    if event==EVENT_SYSTEM_DESKTOPSWITCH{
+        signal(SYNC|DISCOVER|INPUT_DESKTOP);return;
     }
+    if h.is_null(){return;}
     if event >= EVENT_OBJECT_CREATE && (object != 0 || child != 0) {
         return;
     }
@@ -105,6 +109,15 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         signal(SYNC|DISCOVER);return 0;
     }
     match msg {
+        WM_WTSSESSION_CHANGE=>{
+            match w as u32 {
+                WTS_SESSION_LOCK|WTS_SESSION_LOGOFF|WTS_CONSOLE_DISCONNECT|WTS_REMOTE_DISCONNECT=>{
+                    PostMessageW(h,INPUT_SESSION_LOST,0,0);
+                }
+                _=>signal(SYNC|DISCOVER|INPUT_DESKTOP),
+            }
+            0
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
             signal(SYNC | DISCOVER);
             0
@@ -127,6 +140,7 @@ struct Controller {
     hooks: Vec<HWINEVENTHOOK>,
     keys: Vec<i32>,
     hotkey_props:Vec<Vec<u16>>,
+    wts_registered:bool,
 }
 impl Controller {
     fn new() -> Result<Option<Self>, String> {
@@ -146,6 +160,7 @@ impl Controller {
                 hooks: Vec::new(),
                 keys: Vec::new(),
                 hotkey_props:Vec::new(),
+                wts_registered:false,
             };
             let instance = GetModuleHandleW(null());
             let class = os::wide("HoekControllerWindow");
@@ -188,6 +203,7 @@ impl Controller {
     fn listen(&mut self) -> Result<(), String> {
         unsafe {
             for (lo, hi) in [
+                (EVENT_SYSTEM_DESKTOPSWITCH,EVENT_SYSTEM_DESKTOPSWITCH),
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -217,7 +233,18 @@ impl Controller {
     }
 }
 impl Controller {
+    fn watch_session(&mut self)->Result<(),String>{
+        if self.wts_registered{return Ok(())}
+        if unsafe{WTSRegisterSessionNotification(self.handle,NOTIFY_FOR_THIS_SESSION)}==0 {
+            return Err(format!("Cannot monitor secure session changes: {}",std::io::Error::last_os_error()))
+        }
+        self.wts_registered=true;Ok(())
+    }
+    fn unwatch_session(&mut self){
+        if self.wts_registered{unsafe{WTSUnRegisterSessionNotification(self.handle);};self.wts_registered=false;}
+    }
     fn stop_input(&mut self) {
+        self.unwatch_session();
         unsafe {
             CTRL.store(0, Ordering::Release);
             SetConsoleCtrlHandler(Some(ctrl_handler), 0);
@@ -240,7 +267,7 @@ impl Drop for Controller {
         unsafe {
             if !self.handle.is_null() {
                 RemovePropW(self.handle, os::wide("Hoek.ActiveWorkspace").as_ptr());
-                for prop in ["Hoek.FocusedWindow","Hoek.FocusedPid","Hoek.ManagedCount","Hoek.WorkspaceCount"] {
+                for prop in ["Hoek.FocusedWindow","Hoek.FocusedPid","Hoek.ManagedCount","Hoek.WorkspaceCount","Hoek.DesktopBackend"] {
                     RemovePropW(self.handle,os::wide(prop).as_ptr());
                 }
                 for prop in self.hotkey_props.drain(..){RemovePropW(self.handle,prop.as_ptr());}
@@ -252,42 +279,29 @@ impl Drop for Controller {
         }
     }
 }
-fn publish(h: HWND, msg: u32, last: &mut u8, n: u8) {
-    if *last == n {
-        return;
-    }
-    unsafe {
-        if SetPropW(
-            h,
-            os::wide("Hoek.ActiveWorkspace").as_ptr(),
-            n as usize as HANDLE,
-        ) != 0
-        {
-            if msg != 0 {
-                PostMessageW(HWND_BROADCAST, msg, n as usize, 0);
-            }
-            *last = n;
-        }
+fn publish(h:HWND,msg:u32,last:&mut u8,n:u8){
+    if *last==n{return}
+    unsafe{
+        let name=os::wide("Hoek.ActiveWorkspace");
+        let ok=if n==0{RemovePropW(h,name.as_ptr());true}else{SetPropW(h,name.as_ptr(),n as usize as HANDLE)!=0};
+        if ok{if msg!=0{PostMessageW(HWND_BROADCAST,msg,n as usize,0);}*last=n;}
     }
 }
-fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (usize,u32,usize,u8),mgr:&Manager){
+fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (usize,u32,usize,u8,u8),mgr:&Manager){
     publish(h,ws,previous_ws,mgr.workspace());
-    let (focused,pid,count)=mgr.status();let workspaces=mgr.workspace_count();
-    let next=(focused,pid,count,workspaces);if *previous==next{return}
+    let (focused,pid,count)=mgr.status();let workspaces=mgr.workspace_count();let backend=mgr.desktop_status();
+    let next=(focused,pid,count,workspaces,backend);if *previous==next{return}
     unsafe{
-        let focus_key=os::wide("Hoek.FocusedWindow");
-        let pid_key=os::wide("Hoek.FocusedPid");
-        let ok=if focused==0{
-            RemovePropW(h,focus_key.as_ptr());RemovePropW(h,pid_key.as_ptr());true
-        }else{
-            // The PID is the claimed identity, not a fresh lookup of an
-            // HWND that could have been reused between calls.
-            SetPropW(h,pid_key.as_ptr(),pid as usize as HANDLE)!=0
-                && SetPropW(h,focus_key.as_ptr(),focused as HANDLE)!=0
+        let focus_key=os::wide("Hoek.FocusedWindow");let pid_key=os::wide("Hoek.FocusedPid");
+        let ok=if focused==0{RemovePropW(h,focus_key.as_ptr());RemovePropW(h,pid_key.as_ptr());true}else{
+            SetPropW(h,pid_key.as_ptr(),pid as usize as HANDLE)!=0 && SetPropW(h,focus_key.as_ptr(),focused as HANDLE)!=0
         };
         let count_ok=SetPropW(h,os::wide("Hoek.ManagedCount").as_ptr(),(count+1) as HANDLE)!=0;
-        let ws_ok=SetPropW(h,os::wide("Hoek.WorkspaceCount").as_ptr(),workspaces as usize as HANDLE)!=0;
-        if ok && count_ok && ws_ok{
+        let ws_key=os::wide("Hoek.WorkspaceCount");
+        let ws_ok=if workspaces==0{RemovePropW(h,ws_key.as_ptr());true}else{SetPropW(h,ws_key.as_ptr(),workspaces as usize as HANDLE)!=0};
+        let backend_key=os::wide("Hoek.DesktopBackend");
+        let backend_ok=SetPropW(h,backend_key.as_ptr(),backend as usize as HANDLE)!=0;
+        if ok && count_ok && ws_ok && backend_ok{
             *previous=next;if status!=0{PostMessageW(HWND_BROADCAST,status,0,0);}
         }
     }
@@ -521,39 +535,33 @@ fn quit_existing()->Result<(),String>{
     if errors.is_empty(){Ok(())}else{Err(format!("Deactivation incomplete:\n{}",errors.join("\n")))}
 }
 use crate::hotkeys::{Chord,protected,can_fallback,diagnostic_bit};
-struct Registration {
-    action:String,
-    id:i32,
-    requested:Chord,
-    effective:Option<Chord>,
-    primary_error:Option<u32>,
-    failure:Option<u32>,
+use crate::input::{HookGuard,LogicalBinding,LOGICAL_WAKE,HOOK_LOST};
+use hoek_config::KeyboardProfile;
+struct Registration{
+    action:String,id:i32,requested:Chord,effective:Option<Chord>,
+    primary_error:Option<u32>,failure:Option<u32>,hooked:bool,
 }
 fn try_register(hwnd:HWND,id:i32,chord:Chord)->Result<(),u32>{
-    if protected(chord.mods,chord.vk){return Err(0)}
-    unsafe{
-        if RegisterHotKey(hwnd,id,chord.mods|MOD_NOREPEAT,chord.vk)!=0{Ok(())}
-        else {Err(GetLastError())}
-    }
+    if chord.mods&hoek_config::MOD_HOEK!=0 || protected(chord.mods,chord.vk){return Err(0)}
+    unsafe{if RegisterHotKey(hwnd,id,chord.mods|MOD_NOREPEAT,chord.vk)!=0{Ok(())}else{Err(GetLastError())}}
 }
-/// Register all requested shortcuts before attempting any fallbacks. A
-/// fallback never steals another configured chord, or overrides a native key
-/// through keyboard hooks. Only explicit allowlisted defaults and error 1409.
 fn register_plan(hwnd:HWND,cfg:&hoek_config::Config,bindings:&[hoek_config::Binding])->Vec<Registration>{
     let primary=bindings.iter().map(|b|Chord{mods:b.modifiers,vk:b.vk}).collect::<Vec<_>>();
     let mut occupied=primary.clone();
     let mut result=bindings.iter().enumerate().map(|(i,b)|{
         let id=i as i32+1;let requested=primary[i];
-        match try_register(hwnd,id,requested){
-            Ok(())=>Registration{action:b.action.clone(),id,requested,effective:Some(requested),primary_error:None,failure:None},
-            Err(e)=>Registration{action:b.action.clone(),id,requested,effective:None,primary_error:Some(e),failure:Some(e)},
+        let attempt=if b.is_logical(){None}else{Some(try_register(hwnd,id,requested))};
+        match attempt{
+            Some(Ok(()))=>Registration{action:b.action.clone(),id,requested,effective:Some(requested),primary_error:None,failure:None,hooked:false},
+            Some(Err(e))=>Registration{action:b.action.clone(),id,requested,effective:None,primary_error:Some(e),failure:Some(e),hooked:false},
+            None=>Registration{action:b.action.clone(),id,requested,effective:None,primary_error:None,failure:None,hooked:false},
         }
     }).collect::<Vec<_>>();
-    // All exact registrations are now resolved; don't let retries compete with
-    // configured primaries, including an alternate action that didn't register.
-    for (reg,binding) in result.iter_mut().zip(bindings) {
+    // Native primaries first; ordinary stock fallback remains 1409-only.
+    for (reg,binding) in result.iter_mut().zip(bindings){
+        if binding.is_logical(){continue}
         let Some(error)=reg.primary_error else{continue};
-        let Some(fb)=cfg.fallback_binding(binding) else{continue};
+        let Some(fb)=cfg.fallback_binding(binding)else{continue};
         let fallback=Chord{mods:fb.modifiers,vk:fb.vk};
         if !can_fallback(reg.requested,fallback,error,&occupied){continue}
         match try_register(hwnd,reg.id,fallback){
@@ -563,8 +571,29 @@ fn register_plan(hwnd:HWND,cfg:&hoek_config::Config,bindings:&[hoek_config::Bind
     }
     result
 }
-fn describe(reg:&Registration)->String {
+fn logical_fallback(hwnd:HWND,cfg:&hoek_config::Config,bindings:&[hoek_config::Binding],regs:&mut [Registration]){
+    let mut occupied=regs.iter().filter(|r|r.requested.mods&hoek_config::MOD_HOEK==0)
+        .map(|r|r.requested).chain(regs.iter().filter_map(|r|r.effective)).collect::<Vec<_>>();
+    for (r,b) in regs.iter_mut().zip(bindings){
+        if !b.is_logical(){continue}
+        let Some(fb)=cfg.logical_fallback_binding(b)else{continue};
+        let chord=Chord{mods:fb.modifiers,vk:fb.vk};
+        if chord.mods&hoek_config::MOD_HOEK!=0 || protected(chord.mods,chord.vk) || occupied.contains(&chord){continue}
+        match try_register(hwnd,r.id,chord){
+            Ok(())=>{r.effective=Some(chord);r.failure=None;occupied.push(chord);}
+            Err(e)=>r.failure=Some(e),
+        }
+    }
+}
+fn describe(reg:&Registration)->String{
     let desired=reg.requested.label();
+    if reg.requested.mods&hoek_config::MOD_HOEK!=0{
+        return match reg.effective{
+            Some(_) if reg.hooked=>format!("{}: {desired} (logical hook)",reg.action),
+            Some(chord)=>format!("{}: logical modifier unavailable, using {}",reg.action,chord.label()),
+            None=>format!("{}: {desired} unavailable (no safe native fallback)",reg.action),
+        }
+    }
     match reg.effective{
         Some(chord) if chord==reg.requested=>format!("{}: {desired}",reg.action),
         Some(chord)=>format!("{}: {desired} unavailable (Win32 {}), using {}",reg.action,reg.primary_error.unwrap_or(0),chord.label()),
@@ -573,39 +602,42 @@ fn describe(reg:&Registration)->String {
     }
 }
 fn check_hotkeys(cfg:&hoek_config::Config,bindings:&[hoek_config::Binding])->Result<(),String>{
-    println!("Probe OS-global registrations while Hoek is inactive; app-local shortcuts and actual Windows routing require live testing. No hooks or window changes.");
-    let regs=register_plan(null_mut(),cfg,bindings);
-    let mut unavailable=0;let mut fallback=0;
+    println!("Probe native registrations while Hoek is inactive. Logical hooks are never installed by this diagnostic; actual routing requires live testing.");
+    let regs=register_plan(null_mut(),cfg,bindings);let mut unavailable=0;let mut fallback=0;let mut logical=0;
     for r in &regs{
+        if r.requested.mods&hoek_config::MOD_HOEK!=0{
+            logical+=1;println!("{}: {} (logical, not probed)",r.action,r.requested.label());continue;
+        }
         if let Some(chord)=r.effective{
             unsafe{UnregisterHotKey(null_mut(),r.id);}
             if chord!=r.requested{fallback+=1;}
         }else{unavailable+=1;}
         println!("{}",describe(r));
     }
-    println!("{fallback} using fallback; {unavailable} unavailable.");
+    println!("{fallback} using fallback; {unavailable} native unavailable; {logical} logical not probed.");
     if unavailable==0{Ok(())}else{Err(format!("{unavailable} global hotkeys unavailable"))}
 }
-impl Controller {
+impl Controller{
     fn hotkey_property(&mut self,name:&str,value:usize){
         let wide=os::wide(name);
-        unsafe{
-            if value!=0 && SetPropW(self.handle,wide.as_ptr(),value as HANDLE)!=0 {
-                self.hotkey_props.push(wide);
-            }
-        }
+        unsafe{if value!=0 && SetPropW(self.handle,wide.as_ptr(),value as HANDLE)!=0{self.hotkey_props.push(wide);}}
     }
-    fn publish_hotkeys(&mut self,regs:&[Registration]){
-        let mut fallback_mask=0usize;let mut unavailable_mask=0usize;
+    fn publish_hotkeys(&mut self,regs:&[Registration],requested:usize,effective:usize,hook_status:usize){
+        let mut fallback_mask=0usize;let mut unavailable_mask=0usize;let mut fallback_total=0usize;let mut unavailable_total=0usize;
         for r in regs{
             self.hotkey_property(&format!("Hoek.HotkeyRequested.{}",r.action),r.requested.pack());
             if let Some(chord)=r.effective{
                 self.hotkey_property(&format!("Hoek.Hotkey.{}",r.action),chord.pack());
-                if chord!=r.requested{fallback_mask|=diagnostic_bit(&r.action);}
-            }else{unavailable_mask|=diagnostic_bit(&r.action);}
+                if chord!=r.requested{fallback_mask|=diagnostic_bit(&r.action);fallback_total+=1;}
+            }else{unavailable_mask|=diagnostic_bit(&r.action);unavailable_total+=1;}
         }
         self.hotkey_property("Hoek.HotkeyFallbackMask",fallback_mask);
         self.hotkey_property("Hoek.HotkeyUnavailableMask",unavailable_mask);
+        self.hotkey_property("Hoek.HotkeyFallbackTotal",fallback_total+1);
+        self.hotkey_property("Hoek.HotkeyUnavailableTotal",unavailable_total+1);
+        self.hotkey_property("Hoek.KeyboardProfileRequested",requested);
+        self.hotkey_property("Hoek.KeyboardProfileEffective",effective);
+        self.hotkey_property("Hoek.LogicalHookStatus",hook_status);
     }
 }
 pub fn run(with_panel: bool) -> Result<(), String> {
@@ -651,38 +683,65 @@ pub fn run(with_panel: bool) -> Result<(), String> {
         }
         return if with_panel{Ok(())}else{Err("already running (use --quit to stop)".into())};
     };
-    let mut keys=HashMap::new();
-    let registrations=register_plan(control.handle,&cfg,&bindings);
-    for reg in &registrations{
-        if reg.effective.is_some(){
-            control.keys.push(reg.id);keys.insert(reg.id,reg.action.clone());
+    let mut registrations=register_plan(control.handle,&cfg,&bindings);
+    for reg in &registrations{if reg.effective.is_some(){control.keys.push(reg.id);}}
+    if !registrations.iter().any(|r|r.action=="quit" && r.effective.is_some()){
+        return Err("The required native quit hotkey could not be registered; no windows or input changes were made".into());
+    }
+    let profile=cfg.hotkeys.profile;
+    let requested_profile=match profile{KeyboardProfile::Stock=>1,KeyboardProfile::HoekMod=>2,KeyboardProfile::F24Mod=>3};
+    let mut effective_profile=1usize;let mut hook_status=1usize;
+    let logical=registrations.iter().zip(&bindings).filter(|(_,b)|b.is_logical())
+        .map(|(r,b)|LogicalBinding{key:b.vk,mods:b.modifiers,action:r.id}).collect::<Vec<_>>();
+    let mut hook=None;
+    if profile!=KeyboardProfile::Stock && !logical.is_empty(){
+        let selected=if profile==KeyboardProfile::HoekMod{crate::input::LWIN}else{crate::input::F24};
+        let installed=(||->Result<HookGuard,String>{
+            if !crate::input::same_input_desktop(){return Err("Hoek logical modifier requires the regular Windows input desktop".into())}
+            control.watch_session()?;
+            HookGuard::install(control.handle,selected,logical)
+        })();
+        match installed{
+            Ok(guard)=>{
+                hook=Some(guard);effective_profile=requested_profile;hook_status=2;
+                for (reg,b) in registrations.iter_mut().zip(&bindings){
+                    if b.is_logical(){reg.effective=Some(reg.requested);reg.hooked=true;}
+                }
+            }
+            Err(e)=>{
+                eprintln!("hoek-wm: logical modifier unavailable: {e}; attempting legacy native fallbacks");
+                control.unwatch_session();hook_status=3;
+                logical_fallback(control.handle,&cfg,&bindings,&mut registrations);
+                for reg in &registrations{if reg.effective.is_some() && !control.keys.contains(&reg.id){control.keys.push(reg.id);}}
+            }
         }
+    }
+    let mut keys=HashMap::new();let mut logical_keys=HashMap::new();
+    for reg in &registrations{
+        if reg.effective.is_some(){if reg.hooked{logical_keys.insert(reg.id,reg.action.clone());}else{keys.insert(reg.id,reg.action.clone());}}
         if reg.effective!=Some(reg.requested){eprintln!("hoek-wm: {}",describe(reg));}
     }
-    control.publish_hotkeys(&registrations);
-    if !keys.values().any(|action|action=="quit") {
-        return Err("The required quit hotkey could not be registered; no windows were touched".into());
-    }
+    control.publish_hotkeys(&registrations,requested_profile,effective_profile,hook_status);
     let journal=crate::recovery::NativeJournal::open()?;
     if journal.has_pending(){return Err("Hoek found pending window recovery. Run hoek-wm.exe --recover before starting another session. No windows were changed.".into())}
-    // The session singleton is already held and there are no unresolved window
-    // claims. Restore any stale taskbar transaction before claiming geometry.
-    // Close only a possible Hoek orphan when that transaction exists.
+    let panel_enabled=with_panel && cfg.panel.enabled;
+    let replace_taskbar=panel_enabled && cfg.desktop.replace_taskbar;
+    let taskbar_mode=cfg.desktop.taskbar_mode;
+    let full_hide=replace_taskbar && taskbar_mode==hoek_config::TaskbarMode::Hide;
+    let wallpaper_asset=if with_panel{cfg.desktop.wallpaper.asset_name()}else{None};
+    // Native virtual desktop capability must be proved before any shell,
+    // wallpaper, taskbar or managed-window mutations.
+    let mut mgr=Manager::new(cfg,path.clone(),journal)?;
     if crate::taskbar::has_owned_pending()? {
         close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,2000)?;
         crate::taskbar::recover_owned_pending()?;
     }
     control.listen()?;
-    let panel_enabled=with_panel && cfg.panel.enabled;
-    let replace_taskbar=panel_enabled && cfg.desktop.replace_taskbar;
-    let taskbar_mode=cfg.desktop.taskbar_mode;
-    let full_hide=replace_taskbar && taskbar_mode==hoek_config::TaskbarMode::Hide;
     if full_hide && unsafe{GetSystemMetrics(SM_CMONITORS)}!=1{
         return Err("Full taskbar replacement requires one monitor. Choose AutoHide for multi-monitor systems; nothing was hidden.".into())
     }
     EXPLORER_RESTART.store(unsafe{RegisterWindowMessageW(os::wide("TaskbarCreated").as_ptr())},Ordering::Release);
-    let mut wallpaper=crate::wallpaper::SessionWallpaper::start(if with_panel{cfg.desktop.wallpaper.asset_name()}else{None})?;
-    let mut mgr=Manager::new(cfg,path.clone(),journal);
+    let mut wallpaper=crate::wallpaper::SessionWallpaper::start(wallpaper_asset)?;
     mgr.capture_initial();
     let mut owned_panel=if panel_enabled{launch_panel(path.as_deref())?}else{None};
     let panel_watch=if replace_taskbar{Some(wait_panel(&mut owned_panel,full_hide)?)}else{None};
@@ -695,10 +754,17 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let ws=unsafe{RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr())};
     let status=unsafe{RegisterWindowMessageW(os::wide("Hoek.StatusChanged.v1").as_ptr())};
     let mut published=0;
-    let mut previous_status=(usize::MAX,0,usize::MAX,0);
+    let mut previous_status=(usize::MAX,0,usize::MAX,0,0);
     let mut timer=false;let mut ack_armed=false;
     let mut safety_reason:Option<String>=None;
     control.hotkey_property("Hoek.TaskbarMode",if taskbar.full_hidden(){3}else if replace_taskbar{2}else{1});
+    // Move the unarmed guard into the active scope: it drops before system or
+    // window recovery on any later error.
+    let active_hook=hook.take();
+    if let Some(guard)=&active_hook{
+        if !crate::input::same_input_desktop(){return Err("Input desktop changed before logical modifier activation".into())}
+        guard.arm()?;
+    }
     mgr.reconcile(true,true,None);
     publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
     unsafe {
@@ -733,6 +799,22 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                 if res==0{break}
             }
             if msg.hwnd == control.handle {
+                if active_hook.is_some() && (msg.message==HOOK_LOST || msg.message==INPUT_SESSION_LOST){
+                    safety_reason=Some("The logical Hoek modifier/session changed; releasing its hook and restoring the desktop.".into());break;
+                }
+                if msg.message==LOGICAL_WAKE{
+                    if let Some(guard)=&active_hook{
+                        if !guard.active(){safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break}
+                        for id in guard.drain(){
+                            if !guard.active(){safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break}
+                            if let Some(action)=logical_keys.get(&id){
+                                mgr.action(action);publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
+                            }
+                        }
+                        if safety_reason.is_some(){break}
+                    }
+                    continue;
+                }
                 if msg.message == QUIT {
                     break;
                 }
@@ -770,6 +852,12 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                     }
                     let flags = DIRTY.swap(0, Ordering::AcqRel);
                     let drag = DRAG_END.swap(0, Ordering::AcqRel);
+                    // Explorer virtual desktops share the normal Win32 input
+                    // desktop. A switch between them is ordinary reconciliation.
+                    // Secure/UAC/session desktop changes fail closed instead.
+                    if flags&INPUT_DESKTOP!=0 && active_hook.is_some() && !crate::input::same_input_desktop(){
+                        safety_reason=Some("Windows input desktop changed; releasing logical modifier.".into());break;
+                    }
                     if flags != 0 && DRAGGING.load(Ordering::Acquire) == 0 {
                         mgr.reconcile(
                             flags & DISCOVER != 0,
@@ -785,6 +873,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
             DispatchMessageW(&msg);
         }
     }
+    drop(active_hook);
     control.stop_input();
     drop(owned_panel);
     let stopped_panel = if safety_reason.is_some() && panel_watch.is_some(){

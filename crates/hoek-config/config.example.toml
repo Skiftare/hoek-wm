@@ -20,6 +20,7 @@ edge = "bottom"    # top | bottom (native taskbar replacement requires bottom).
 height_px = 38
 
 [desktop]
+workspace_backend = "native" # Native Windows desktops only; no artificial fallback.
 replace_taskbar = false # Explicit opt-in; requires enabled bottom Hoek panel.
 taskbar_mode = "auto_hide" # auto_hide | hide (fully hide native bar); ignored unless replace_taskbar=true.
 # Hoek-only mode: enabled=true, edge="bottom", replace_taskbar=true, taskbar_mode="hide".
@@ -39,11 +40,19 @@ suggest_install = true # At most once/session after native fallback; no install 
 # args = ["--new-window"] # Literal arguments, not a shell command string.
 
 [hotkeys]
+profile = "stock" # Explicit keyboard profile: stock | hoek_mod (LWin) | f24_mod (externally mapped F24).
+# Logical profiles activate Hoek+arrows/digits/D/Enter, Hoek+Shift+arrows, and other built-ins.
+# LWin is consumed in hoek_mod; right Win remains native. f24_mod changes no Win mapping.
+# Emergency quit in logical mode: Ctrl+Alt+Shift+Q; explicit non-Win custom quit allowed.
+# Only an exact shipped/full stock table is treated as built-ins on profile selection.
+# Partial/custom bindings remain explicit; Mod continues to mean the configured native modifier.
 mod = "Win+Ctrl+Alt" # Alias used wherever a binding contains Mod.
                      # Older Ctrl+Alt profile can conflict with AltGr and editor shortcuts.
                      # Windows reserves Win chords; verify your system accepts the chosen keys.
 [hotkeys.bindings]
-# The following are built-ins, shown for illustration. Other defaults remain active.
+# The following are stock built-ins, shown for illustration. Other defaults remain active.
+# In logical profiles, complete exact stock tables use logical defaults; custom explicit bindings win.
+# To customize logical bindings use Hoek+Key. Hoek cannot be combined with native Win or used for quit.
 # Win+arrows and Win+1..9 can conflict with Windows Snap and pinned apps.
 # Check registration; stock mappings automatically try Mod+H/J/K/L or Mod+1..9 on OS error 1409.
 # H/J/K/L with Win alone remain native; explicit custom overrides are respected.

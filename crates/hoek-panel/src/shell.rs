@@ -654,11 +654,15 @@ impl Panel {
         }
         let wm=self.controller.as_ref().filter(|peer|peer.live_window())
             .map_or(null_mut(),|peer|peer.hwnd);
-        let (ws,workspace_count,managed_count)=if wm.is_null(){(None,None,None)}else{
+        let (workspace,managed_count)=if wm.is_null(){(layout::WorkspaceView::Unknown,None)}else{
+            // Only the native desktop backend publishes a real catalog.
+            // A missing backend, older high-water slots or partial native
+            // snapshot is never interpreted as a native desktop catalogue.
+            let backend=GetPropW(wm,wide("Hoek.DesktopBackend").as_ptr()) as usize;
             let active=GetPropW(wm,wide("Hoek.ActiveWorkspace").as_ptr()) as usize;
             let count=GetPropW(wm,wide("Hoek.WorkspaceCount").as_ptr()) as usize;
-            let (active,count)=layout::workspace_status(active,count);
-            (active,count,layout::managed_count(GetPropW(wm,wide("Hoek.ManagedCount").as_ptr()) as usize))
+            (layout::WorkspaceView::from_ipc(backend,active,count),
+                layout::managed_count(GetPropW(wm,wide("Hoek.ManagedCount").as_ptr()) as usize))
         };
         let focused_title=if wm.is_null(){None}else{
             let key=wide("Hoek.FocusedWindow");
@@ -686,8 +690,7 @@ impl Panel {
                 (w, h),
                 d,
                 &self.cfg,
-                ws,
-                workspace_count,
+                workspace,
                 managed_count,
                 focused_title.as_deref(),
                 &clock,

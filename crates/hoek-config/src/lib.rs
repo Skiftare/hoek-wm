@@ -138,9 +138,20 @@ pub enum TaskbarMode {
     Hide,
 }
 
+/// The native workspace implementation is the only supported backend.
+/// A host unable to use it must report it as unavailable, not silently
+/// substitute artificial workspaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceBackend {
+    #[default]
+    Native,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DesktopConfig {
+    pub workspace_backend: WorkspaceBackend,
     /// Opt in to native taskbar replacement for an enabled bottom panel.
     /// Session owner restores original native state when Hoek exits.
     pub replace_taskbar: bool,
@@ -261,9 +272,25 @@ fn valid_terminal_exe(program: &str) -> bool {
         && components.all(valid_component)
 }
 
+/// Opt-in logical keyboard modifier sources. Stock does not consume any
+/// physical Windows key through a hook. F24 assumes an externally mapped key;
+/// choosing it does not install a system-wide key map.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardProfile {
+    #[default]
+    Stock,
+    HoekMod,
+    F24Mod,
+}
+
+/// Internal logical modifier bit. NEVER pass this bit to RegisterHotKey.
+pub const MOD_HOEK: u32 = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HotkeyConfig {
+    pub profile: KeyboardProfile,
     #[serde(rename = "mod")]
     pub modifier: String,
     /// Overrides, keyed by action slug. An empty string disables an optional action.
@@ -273,6 +300,7 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
+            profile: KeyboardProfile::Stock,
             modifier: "Win+Ctrl+Alt".to_owned(),
             bindings: BTreeMap::new(),
         }
@@ -300,10 +328,17 @@ pub struct WindowRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub action: String,
-    /// MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8.
+    /// MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8;
+    /// MOD_HOEK=16 is internal and must not be sent to RegisterHotKey.
     pub modifiers: u32,
     /// Windows virtual-key code. No keyboard hooks/Win32 dependencies in this crate.
     pub vk: u32,
+}
+
+impl Binding {
+    pub fn is_logical(&self) -> bool {
+        self.modifiers & MOD_HOEK != 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,6 +455,9 @@ impl Config {
     /// requested primary chords, and reports the actual mapping.
     /// No fallback for custom action/chord choices or protected Win+L.
     pub fn fallback_binding(&self, binding: &Binding) -> Option<Binding> {
+        if self.hotkeys.profile != KeyboardProfile::Stock || binding.is_logical() {
+            return None;
+        }
         let modifier = parse_modifiers(&self.hotkeys.modifier).ok()?;
         let defaults = default_bindings();
         let primary = defaults.get(&binding.action)?;
@@ -450,6 +488,35 @@ impl Config {
         Some(Binding {action: binding.action.clone(), modifiers: modifier, vk: key})
     }
 
+    /// A reported, native-only alternative if the optional logical hook
+    /// itself failed to install. The host MUST first attempt regular native
+    /// primaries, avoid duplicates, and diagnose fallback activation.
+    /// Custom logical choices are never silently translated.
+    pub fn logical_fallback_binding(&self, binding: &Binding) -> Option<Binding> {
+        if self.hotkeys.profile == KeyboardProfile::Stock || !binding.is_logical() {
+            return None;
+        }
+        let modifier = parse_modifiers(&self.hotkeys.modifier).ok()?;
+        let mut logical = default_bindings();
+        logical_defaults(&mut logical);
+        let primary = logical.get(&binding.action)?;
+        if !self.hotkeys.is_exact_stock_table(modifier)
+            && self.hotkeys.bindings.get(&binding.action).is_some_and(|custom| custom != primary)
+        {
+            return None;
+        }
+        if parse_chord(primary, modifier).ok()? != (binding.modifiers, binding.vk) {
+            return None;
+        }
+        let mut legacy = default_bindings();
+        legacy_navigation(&mut legacy);
+        legacy.insert("launcher".into(), "Mod+Space".into());
+        legacy.insert("terminal".into(), "Mod+Enter".into());
+        let (mods, vk) = parse_chord(legacy.get(&binding.action)?, modifier).ok()?;
+        if mods & MOD_HOEK != 0 { return None; }
+        Some(Binding {action: binding.action.clone(), modifiers: mods, vk})
+    }
+
     pub fn bindings(&self) -> Result<Vec<Binding>, ConfigError> {
         let modifier = parse_modifiers(&self.hotkeys.modifier)
             .map_err(|e| ConfigError(format!("hotkeys.mod: {e}")))?;
@@ -468,12 +535,23 @@ impl Config {
         {
             map.insert("launcher".into(), "Mod+Space".into());
         }
+        // The logical profile changes built-ins, not explicit custom values.
+        // A complete exact shipped/full stock table is treated as built-ins
+        // only after explicit profile selection. Partial or modified tables
+        // retain every explicit override, even if an override uses native Win.
+        let logical = self.hotkeys.profile != KeyboardProfile::Stock;
+        let exact_stock = self.hotkeys.is_exact_stock_table(modifier);
+        if logical {
+            logical_defaults(&mut map);
+        }
         for (action, chord) in &self.hotkeys.bindings {
             ensure(
                 map.contains_key(action),
                 format!("hotkeys.bindings: unknown action '{action}'"),
             )?;
-            map.insert(action.clone(), chord.clone());
+            if !logical || !exact_stock {
+                map.insert(action.clone(), chord.clone());
+            }
         }
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -487,6 +565,18 @@ impl Config {
             }
             let (mods, vk) = parse_chord(&chord, modifier)
                 .map_err(|e| ConfigError(format!("hotkeys.bindings.{action}: {e}")))?;
+            ensure(
+                logical || mods & MOD_HOEK == 0,
+                format!("hotkeys.bindings.{action}: Hoek requires an opt-in keyboard profile"),
+            )?;
+            ensure(
+                action != "quit" || !logical || mods & (MOD_HOEK | 8) == 0,
+                "hotkeys.bindings.quit: logical profiles require a native emergency quit chord without Hoek or Win (e.g. Ctrl+Alt+Shift+Q)",
+            )?;
+            ensure(
+                self.hotkeys.profile != KeyboardProfile::F24Mod || vk != 0x87,
+                format!("hotkeys.bindings.{action}: F24 is the logical modifier source in f24_mod"),
+            )?;
             ensure(
                 seen.insert((mods, vk)),
                 format!("hotkeys.bindings.{action}: duplicate chord '{chord}'"),
@@ -520,6 +610,18 @@ fn legacy_navigation(m: &mut BTreeMap<String, String>) {
 }
 
 impl HotkeyConfig {
+    fn is_exact_stock_table(&self, modifier: u32) -> bool {
+        if modifier != 11 { return false; }
+        let stock_table = default_bindings();
+        let sample = sample_bindings(&stock_table);
+        let mut early_full = stock_table.clone();
+        early_full.remove("terminal");
+        let mut early_sample = sample.clone();
+        early_sample.remove("terminal");
+        self.bindings == stock_table || self.bindings == sample
+            || self.bindings == early_full || self.bindings == early_sample
+    }
+
     // Migrate only complete exact prior stock tables (full or shipped sample).
     // New schema markers let a copied new sample intentionally retain old
     // values. No migration writes the user's file.
@@ -534,18 +636,10 @@ impl HotkeyConfig {
         // All pre-0.1.4 defaults used Mod+Space (including older nav tables).
         let mut previous = default_bindings();
         previous.insert("launcher".into(), "Mod+Space".into());
-        let sample_of = |full: &BTreeMap<String, String>| {
-            let mut sample = full.clone();
-            sample.retain(|name, _| {
-                (!name.starts_with("workspace-") && !name.starts_with("send-to-workspace-"))
-                    || name == "workspace-1" || name == "send-to-workspace-1"
-            });
-            sample
-        };
-        let previous_sample = sample_of(&previous);
+        let previous_sample = sample_bindings(&previous);
         let mut legacy = previous.clone();
         legacy_navigation(&mut legacy);
-        let legacy_sample = sample_of(&legacy);
+        let legacy_sample = sample_bindings(&legacy);
         let mut early_full = legacy.clone();
         early_full.remove("terminal");
         let mut early_sample = legacy_sample.clone();
@@ -571,6 +665,41 @@ impl HotkeyConfig {
             self.bindings.insert("launcher".into(), "Win+D".into());
         }
     }
+}
+
+fn sample_bindings(full: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut sample = full.clone();
+    sample.retain(|name, _| {
+        (!name.starts_with("workspace-") && !name.starts_with("send-to-workspace-"))
+            || name == "workspace-1" || name == "send-to-workspace-1"
+    });
+    sample
+}
+
+fn logical_defaults(m: &mut BTreeMap<String, String>) {
+    for (direction, key) in [("left","Left"),("right","Right"),("up","Up"),("down","Down")] {
+        m.insert(format!("focus-{direction}"), format!("Hoek+{key}"));
+        m.insert(format!("move-{direction}"), format!("Hoek+Shift+{key}"));
+    }
+    for (action, chord) in [
+        ("stack-left", "Hoek+U"),
+        ("stack-right", "Hoek+I"),
+        ("unstack", "Hoek+O"),
+        ("launcher", "Hoek+D"),
+        ("terminal", "Hoek+Enter"),
+        ("grow", "Hoek+Period"),
+        ("shrink", "Hoek+Comma"),
+        ("toggle-float", "Hoek+F"),
+    ] {
+        m.insert(action.into(), chord.into());
+    }
+    for n in 1..=9 {
+        m.insert(format!("workspace-{n}"), format!("Hoek+{n}"));
+        m.insert(format!("send-to-workspace-{n}"), format!("Hoek+F{n}"));
+    }
+    // A laptop may lack RWin and the hook consumes LWin. Emergency exit must
+    // be ordinary native input with no physical/logical Windows modifier.
+    m.insert("quit".into(), "Ctrl+Alt+Shift+Q".into());
 }
 
 fn default_bindings() -> BTreeMap<String, String> {
@@ -627,10 +756,13 @@ fn parse_chord(s: &str, configured_mod: u32) -> Result<(u32, u32), ConfigError> 
         if pieces.peek().is_none() {
             let vk = vk(p).ok_or_else(|| ConfigError(format!("unknown key '{p}'")))?;
             ensure(bits != 0, "a global hotkey must include a modifier")?;
+            ensure(bits & (MOD_HOEK | 8) != (MOD_HOEK | 8), "logical Hoek and native Win cannot be combined")?;
             return Ok((bits, vk));
         }
         let b = if p.eq_ignore_ascii_case("mod") {
             configured_mod
+        } else if p.eq_ignore_ascii_case("hoek") {
+            MOD_HOEK
         } else {
             modifier_bit(p).ok_or_else(|| ConfigError(format!("unknown modifier '{p}'")))?
         };

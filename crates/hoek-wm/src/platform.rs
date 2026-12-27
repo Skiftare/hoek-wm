@@ -260,14 +260,21 @@ pub fn position(id: Id, r: Rect) -> bool {
         (Some(raw),Some(frame))=>crate::frame::outer_for(r,raw,frame),
         _=>r,
     };
+    position_raw(id,r)
+}
+/// Screen-coordinate outer rect, without activation, show, hide or z-order
+/// changes. Manager uses it for exact-owned inactive-desktop geometry restore
+/// only after verifying membership, normal show state and DWM cloaking.
+pub fn position_raw(id:Id,r:Rect)->bool {
+    if r.width<=0 || r.height<=0 {return false;}
     unsafe {
         SetWindowPos(
             hwnd(id),
             null_mut(),
             r.x,
             r.y,
-            r.width.max(1),
-            r.height.max(1),
+            r.width,
+            r.height,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
         ) != 0
     }

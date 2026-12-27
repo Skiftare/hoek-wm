@@ -1,7 +1,7 @@
 //! Native modal desktop settings. All mutations go through the shared
 //! SettingsEditor transaction only after an explicit Apply button press.
 use super::*;
-use hoek_config::{DesktopSettings, Edge, SettingsEditor, TaskbarMode, Wallpaper};
+use hoek_config::{DesktopSettings, Edge, KeyboardProfile, SettingsEditor, TaskbarMode, Wallpaper};
 
 const SETTINGS_CLASS:&str="HoekDesktopSettingsWindow";
 const S_ACTION:u32=WM_APP+62;
@@ -16,6 +16,9 @@ const S_INFO:i32=308;
 const S_APPLY:i32=309;
 const S_CANCEL:i32=310;
 const S_MODE:i32=311;
+const S_WORK_LABEL:i32=312;
+const S_KEY_LABEL:i32=314;
+const S_KEY:i32=315;
 
 unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
     let edge=match SendMessageW(GetDlgItem(h,S_EDGE),CB_GETCURSEL,0,0){
@@ -30,10 +33,14 @@ unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
     let taskbar_mode=match SendMessageW(GetDlgItem(h,S_MODE),CB_GETCURSEL,0,0){
         0=>TaskbarMode::AutoHide,1=>TaskbarMode::Hide,_=>return Err("Select native taskbar behavior.".into()),
     };
+    let keyboard_profile=match SendMessageW(GetDlgItem(h,S_KEY),CB_GETCURSEL,0,0){
+        0=>KeyboardProfile::Stock,1=>KeyboardProfile::HoekMod,2=>KeyboardProfile::F24Mod,
+        _=>return Err("Select keyboard profile.".into()),
+    };
     if replace_taskbar && (!panel_enabled || edge!=Edge::Bottom){
         return Err("Taskbar replacement requires an enabled bottom panel. Uncheck replacement or select Bottom and enable panel.".into());
     }
-    Ok(DesktopSettings{panel_enabled,panel_edge:edge,replace_taskbar,taskbar_mode,wallpaper})
+    Ok(DesktopSettings{panel_enabled,panel_edge:edge,replace_taskbar,taskbar_mode,wallpaper,keyboard_profile})
 }
 unsafe fn add_combo(h:HWND,id:i32,items:&[&str],selected:usize)->Result<(),String>{
     let combo=GetDlgItem(h,id);
@@ -48,11 +55,13 @@ unsafe fn add_combo(h:HWND,id:i32,items:&[&str],selected:usize)->Result<(),Strin
 unsafe fn layout(h:HWND){
     let dpi=GetDpiForWindow(h).max(96);
     let mut r:RECT=std::mem::zeroed();GetClientRect(h,&mut r);
-    let g=dip(16,dpi);let w=(r.right-2*g).max(1);
-    let line=dip(28,dpi);
+    let compact=r.bottom<dip(480,dpi);
+    let g=dip(if compact{10}else{16},dpi);let w=(r.right-2*g).max(1);
+    let line=dip(if compact{24}else{28},dpi);
     let pos=|id:i32,x:i32,y:i32,width:i32,height:i32|{let c=GetDlgItem(h,id);if !c.is_null(){MoveWindow(c,x,y,width.max(1),height.max(1),1);}};
     let mut y=g;
-    pos(S_TITLE,g,y,w,dip(48,dpi));y+=dip(50,dpi);
+    let title_h=dip(if compact{34}else{48},dpi);
+    pos(S_TITLE,g,y,w,title_h);y+=title_h+dip(2,dpi);
     pos(S_PANEL,g,y,w,line);y+=line+g/2;
     pos(S_EDGE_LABEL,g,y,w,line);y+=line;
     pos(S_EDGE,g,y,w,dip(132,dpi));y+=line+g/2;
@@ -60,6 +69,11 @@ unsafe fn layout(h:HWND){
     let mode_left=(w*43/100).max(dip(120,dpi)).min((w-g).max(1));
     pos(S_REPLACE,g,y,mode_left-g/2,line);
     pos(S_MODE,g+mode_left,y,w-mode_left,dip(132,dpi));
+    y+=line+g/2;
+    pos(S_WORK_LABEL,g,y,w,line);
+    y+=line+g/2;
+    pos(S_KEY_LABEL,g,y,mode_left-g/2,line);
+    pos(S_KEY,g+mode_left,y,w-mode_left,dip(132,dpi));
     y+=line+g/2;
     pos(S_WALL_LABEL,g,y,w,line);y+=line;
     pos(S_WALL,g,y,w,dip(168,dpi));y+=line+g;
@@ -77,7 +91,7 @@ unsafe fn scale_font(h:HWND)->Font{
         CreateFontIndirectW(&metrics.lfMessageFont)
     }else{null_mut()};
     let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
-    for id in S_TITLE..=S_MODE{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    for id in S_TITLE..=S_KEY{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
     Font(f)
 }
 unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -139,7 +153,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         let mut current_font;
         let _owned=Window(h);
         let dpi=GetDpiForWindow(h).max(96);
-        let width=dip(550,dpi).min(r.right-r.left);let height=dip(490,dpi).min(r.bottom-r.top);
+        let width=dip(550,dpi).min(r.right-r.left);let height=dip(590,dpi).min(r.bottom-r.top);
         SetWindowPos(h,null_mut(),r.left+(r.right-r.left-width)/2,r.top+(r.bottom-r.top-height)/2,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
         let square=1i32;DwmSetWindowAttribute(h,33,(&square as *const i32).cast(),4);
         if !high_contrast(){DwmSetWindowAttribute(h,20,(&square as *const i32).cast(),4);}
@@ -149,22 +163,27 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         control(h,S_EDGE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         let replace=control(h,S_REPLACE,"BUTTON","Replace Windows taskbar",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
         control(h,S_MODE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
+        control(h,S_WORK_LABEL,"STATIC","Workspaces: native Windows desktops (supported OS required)",0)?;
+        control(h,S_KEY_LABEL,"STATIC","Keyboard profile",0)?;
+        control(h,S_KEY,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         control(h,S_WALL_LABEL,"STATIC","Bundled wallpaper (original restored on deactivation)",0)?;
         control(h,S_WALL,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
-        control(h,S_INFO,"STATIC","Apply saves; deactivate and activate to use changes. Replacement requires an enabled bottom panel. Auto-hide leaves hover access; Hide restores the native bar on exit. Unsupported replacement stays native.",0)?;
+        control(h,S_INFO,"STATIC","Apply then reactivate. Replacement needs an enabled bottom panel. Native desktop support is required; no legacy fallback. Hoek Mod consumes left Win; right Win stays native. F24 requires an external mapping. Custom bindings are preserved.",0)?;
         control(h,S_APPLY,"BUTTON","Apply",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         control(h,S_CANCEL,"BUTTON","Cancel",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         SendMessageW(panel,BM_SETCHECK,settings.panel_enabled as usize,0);
         SendMessageW(replace,BM_SETCHECK,settings.replace_taskbar as usize,0);
         let mode=match settings.taskbar_mode {TaskbarMode::AutoHide=>0,TaskbarMode::Hide=>1};
         add_combo(h,S_MODE,&["Auto-hide (reveal on hover)","Hide while Hoek runs"],mode)?;
+        let keyboard=match settings.keyboard_profile {KeyboardProfile::Stock=>0,KeyboardProfile::HoekMod=>1,KeyboardProfile::F24Mod=>2};
+        add_combo(h,S_KEY,&["Stock (registered hotkeys)","Hoek Mod (left Win)","F24 Mod (external mapping)"],keyboard)?;
         add_combo(h,S_EDGE,&["Bottom","Top"],if settings.panel_edge==Edge::Bottom{0}else{1})?;
         let wallpaper=match settings.wallpaper{Wallpaper::Keep=>0,Wallpaper::Graphite=>1,Wallpaper::Amber=>2,Wallpaper::Monolith=>3};
         add_combo(h,S_WALL,&["Keep current wallpaper","Graphite","Amber","Monolith"],wallpaper)?;
         current_font=scale_font(h);layout(h);
         EnableWindow(owner,0);let _reenable=Owner(owner);
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);SetFocus(panel);
-        let order=[S_PANEL,S_EDGE,S_REPLACE,S_MODE,S_WALL,S_APPLY,S_CANCEL];
+        let order=[S_PANEL,S_EDGE,S_REPLACE,S_MODE,S_KEY,S_WALL,S_APPLY,S_CANCEL];
         let mut msg:MSG=std::mem::zeroed();
         while IsWindow(h)!=0{
             let next=GetMessageW(&mut msg,null_mut(),0,0);
@@ -172,7 +191,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
             if next==0{PostQuitMessage(msg.wParam as i32);return Ok(false);}
             let key=if msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
             let focus=GetFocus();let id=GetDlgCtrlID(focus);
-            let dropped=matches!(id,S_EDGE|S_MODE|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
+            let dropped=matches!(id,S_EDGE|S_MODE|S_KEY|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
             if key==VK_ESCAPE&&!dropped{return Ok(false);}
             if key==VK_TAB&&!dropped{
                 let idx=order.iter().position(|&i|i==id).unwrap_or(0);

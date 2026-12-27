@@ -68,7 +68,11 @@ unsafe fn high_contrast()->bool{
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-enum Status{Inactive,Starting,Active{workspace:usize,managed:Option<usize>,fallback:u32,unavailable:u32,taskbar:usize},Other}
+enum Status{Inactive,Starting,Active{
+    workspace:usize,desktop_count:usize,desktop_backend:usize,
+    managed:Option<usize>,fallback:u32,unavailable:u32,taskbar:usize,
+    keyboard_requested:usize,keyboard_effective:usize,logical_hook:usize
+},Other}
 fn same_file(a:&Path,b:&Path)->bool{
     let (Ok(a),Ok(b))=(fs::canonicalize(a),fs::canonicalize(b)) else{return false};
     match (a.to_str(),b.to_str()){
@@ -110,14 +114,54 @@ fn session_status(exe:&Path)->Status{
         Err(())=>return Status::Other,
     };
     unsafe{
-        let ws=GetPropW(h,wide("Hoek.ActiveWorkspace").as_ptr()) as usize;
-        if !(1..=9).contains(&ws){return Status::Starting;}
-        let windows=GetPropW(h,wide("Hoek.ManagedCount").as_ptr()) as usize;
-        let fallback=(GetPropW(h,wide("Hoek.HotkeyFallbackMask").as_ptr()) as usize & 0x7fff).count_ones();
-        let unavailable=(GetPropW(h,wide("Hoek.HotkeyUnavailableMask").as_ptr()) as usize & 0x7fff).count_ones();
-        let taskbar=GetPropW(h,wide("Hoek.TaskbarMode").as_ptr()) as usize;
-        Status::Active{workspace:ws,managed:windows.checked_sub(1),fallback,unavailable,taskbar}
+        let property=|key:&str|GetPropW(h,wide(key).as_ptr()) as usize;
+        let ws=property("Hoek.ActiveWorkspace");
+        let desktop_count=property("Hoek.WorkspaceCount");
+        let desktop_backend=property("Hoek.DesktopBackend");
+        let taskbar=property("Hoek.TaskbarMode");
+        if ws==0 && desktop_backend==0 && taskbar==0{return Status::Starting;}
+        let windows=property("Hoek.ManagedCount");
+        let fallback=diagnostic_count(property("Hoek.HotkeyFallbackTotal"),property("Hoek.HotkeyFallbackMask"));
+        let unavailable=diagnostic_count(property("Hoek.HotkeyUnavailableTotal"),property("Hoek.HotkeyUnavailableMask"));
+        Status::Active{workspace:ws,desktop_count,desktop_backend,
+            managed:windows.checked_sub(1),fallback,unavailable,taskbar,
+            keyboard_requested:property("Hoek.KeyboardProfileRequested"),
+            keyboard_effective:property("Hoek.KeyboardProfileEffective"),
+            logical_hook:property("Hoek.LogicalHookStatus")}
     }
+}
+fn diagnostic_count(encoded:usize,mask:usize)->u32 {
+    encoded.checked_sub(1).and_then(|n|u32::try_from(n).ok())
+        .unwrap_or_else(||(mask&0x7fff).count_ones())
+}
+fn desktop_label(backend:usize,active:usize,count:usize)->String {
+    match backend {
+        2 if (1..=256).contains(&count) && (1..=count).contains(&active) =>
+            format!("Native desktop {active}/{count}"),
+        2=>"Native desktop status pending".into(),
+        3=>"Native desktops unavailable".into(),
+        _=>"Desktop backend not reported".into(),
+    }
+}
+fn profile_label(profile:usize)->&'static str {
+    match profile {
+        1=>"Stock",
+        2=>"Hoek Mod (LWin)",
+        3=>"F24 Mod",
+        _=>"not reported",
+    }
+}
+fn keyboard_label(requested:usize,effective:usize,hook:usize)->String {
+    let mut text=format!("Keyboard: {}",profile_label(effective));
+    if matches!(requested,1..=3) && requested!=effective {
+        text.push_str(&format!("; requested {}",profile_label(requested)));
+    }
+    match hook {
+        2=>text.push_str(" · hook installed"),
+        3=>text.push_str(" · hook failed"),
+        _=>{}
+    }
+    text
 }
 /// Controller-reported effective state, not the next session's preference.
 fn taskbar_label(mode:usize)->&'static str {
@@ -141,7 +185,7 @@ fn reported_hotkey_bit(action:&str)->Option<usize>{
 
 fn shortcut(mods:u32,key:u32)->String{
     let mut parts=Vec::<String>::new();
-    for (flag,name) in [(8,"Win"),(2,"Ctrl"),(1,"Alt"),(4,"Shift")]{
+    for (flag,name) in [(16,"Hoek"),(8,"Win"),(2,"Ctrl"),(1,"Alt"),(4,"Shift")]{
         if mods&flag!=0{parts.push(name.to_owned());}
     }
     let key=match key{
@@ -164,8 +208,14 @@ fn guide(config:&hoek_config::Config,exe:&Path)->Result<String,String>{
             hoek_config::TaskbarMode::Hide => "hide native taskbar while Hoek runs",
         }
     };
-    let mut text=format!("NEXT ACTIVATION\r\nConfigured taskbar: {next_taskbar}. The active status above is independent of this preference.\r\n\r\nSHORTCUTS\r\nThe active session's registered chords are shown when reported. OS registration does not guarantee every key event is routed.\r\n\r\n");
+    let next_keyboard=match config.hotkeys.profile {
+        hoek_config::KeyboardProfile::Stock=>profile_label(1),
+        hoek_config::KeyboardProfile::HoekMod=>profile_label(2),
+        hoek_config::KeyboardProfile::F24Mod=>profile_label(3),
+    };
+    let mut text=format!("NEXT ACTIVATION\r\nConfigured taskbar: {next_taskbar}.\r\nConfigured keyboard: {next_keyboard}.\r\nWorkspaces: native Windows desktops only (supported OS required).\r\nHoek Mod uses left Win; right Win stays native. F24 requires external mapping.\r\nThe active status above is independent of these preferences.\r\n\r\nSHORTCUTS\r\nAccepted chords are shown when reported; OS registration or hook installation does not prove interactive routing.\r\n\r\n");
     let unavailable=controller.map_or(0,|h|unsafe{GetPropW(h,wide("Hoek.HotkeyUnavailableMask").as_ptr()) as usize});
+    let desktop_backend=controller.map_or(0,|h|unsafe{GetPropW(h,wide("Hoek.DesktopBackend").as_ptr()) as usize});
     // Include actions which were enabled in the active session but disabled
     // in the just-edited config. Read properties only from the verified HWND.
     let mut actions=std::collections::BTreeMap::new();
@@ -185,7 +235,7 @@ fn guide(config:&hoek_config::Config,exe:&Path)->Result<String,String>{
             let registered=unsafe{GetPropW(h,wide(format!("Hoek.Hotkey.{action}")).as_ptr()) as usize};
             if requested!=0{
                 let target=unpack(requested);
-                chord=if registered==0 {format!("{target} (OS unavailable)")}
+                chord=if registered==0 {format!("{target} (unavailable)")}
                     else if requested!=registered {format!("{} (fallback; requested {target})",unpack(registered))}
                     else{target.clone()};
                 if configured.as_deref()!=Some(target.as_str()){
@@ -194,16 +244,19 @@ fn guide(config:&hoek_config::Config,exe:&Path)->Result<String,String>{
             }else if let Some(bit)=reported_hotkey_bit(&action){
                 // Compatibility with controllers that only publish navigation
                 // properties and known fallback/unavailable masks.
-                if unavailable & (1usize<<bit)!=0 {chord=format!("{chord} (OS unavailable)");}
+                if unavailable & (1usize<<bit)!=0 {chord=format!("{chord} (unavailable)");}
                 else if registered!=0{
                     let actual=unpack(registered);
-                    if actual!=chord{chord=format!("{actual} (registered; configured {chord})");}
+                    if actual!=chord{chord=format!("{actual} (accepted; configured {chord})");}
                 }else if configured.is_none(){continue;}
             }else if configured.is_none(){continue;}
         }
+        if controller.is_some() && desktop_backend!=2 && action.contains("workspace") {
+            chord.push_str(" (native desktop status unavailable)");
+        }
         text.push_str(&format!("{chord}  —  {}\r\n",action.replace('-'," ")));
     }
-    text.push_str("\r\nEmergency: run hoek-session.exe --deactivate. For interrupted sessions, use Recover while inactive.\r\n");
+    text.push_str("\r\nEmergency: use the active quit chord if available, or run hoek-session.exe --deactivate. For interrupted sessions, use Recover while inactive.\r\n");
     Ok(text)
 }
 
@@ -362,7 +415,7 @@ unsafe fn layout(h:HWND){
             let ch=GetDlgItem(h,*id);if !ch.is_null(){MoveWindow(ch,gap+(item+gap)*i as i32,y,item,height.max(1),1);}
         }
     };
-    move_row(&[ID_STATUS],y,dip(60,dpi));y+=dip(64,dpi);
+    move_row(&[ID_STATUS],y,dip(80,dpi));y+=dip(84,dpi);
     move_row(&[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER],y,button);y+=button+gap;
     move_row(&[ID_SETTINGS,ID_CONFIG,ID_DOCS,ID_REFRESH],y,button);y+=button+gap;
     let update_h=dip(48,dpi);
@@ -423,8 +476,10 @@ unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState)
     let summary=match status{
         Status::Inactive=>format!("Hoek {}   ·   INACTIVE",env!("CARGO_PKG_VERSION")),
         Status::Starting=>"Hoek · STARTING / STOPPING".into(),
-        Status::Active{workspace,managed,fallback,unavailable,taskbar}=>format!("Hoek {}   ·   ACTIVE   ·   Workspace {workspace}{}\r\n{}\r\n{fallback} shortcut fallback(s) · {unavailable} unavailable",env!("CARGO_PKG_VERSION"),
-            managed.map_or(String::new(),|n|format!("   ·   {n} windows")),taskbar_label(taskbar)),
+        Status::Active{workspace,desktop_count,desktop_backend,managed,fallback,unavailable,taskbar,keyboard_requested,keyboard_effective,logical_hook}=>format!(
+            "Hoek {}   ·   ACTIVE   ·   {}{}\r\n{}\r\n{}\r\n{fallback} shortcut fallback(s) · {unavailable} unavailable",env!("CARGO_PKG_VERSION"),
+            desktop_label(desktop_backend,workspace,desktop_count),managed.map_or(String::new(),|n|format!("   ·   {n} windows")),
+            taskbar_label(taskbar),keyboard_label(keyboard_requested,keyboard_effective,logical_hook)),
         Status::Other=>"Another or unverified Hoek controller is present. No session commands sent.".into(),
     };
     set_text(h,ID_STATUS,&summary);
@@ -624,9 +679,23 @@ mod tests{
         assert_eq!(taskbar_label(3),"Native taskbar hidden by Hoek");
         assert_eq!(taskbar_label(42),"Native taskbar state not reported");
     }
+    #[test]fn native_desktop_and_keyboard_status(){
+        assert_eq!(desktop_label(2,12,16),"Native desktop 12/16");
+        assert_eq!(desktop_label(2,0,9),"Native desktop status pending");
+        assert_eq!(desktop_label(3,1,1),"Native desktops unavailable");
+        assert_eq!(desktop_label(1,1,9),"Desktop backend not reported");
+        assert_eq!(diagnostic_count(5,0),4);
+        assert_eq!(diagnostic_count(0,1<<14),1);
+        assert_eq!(diagnostic_count(1,1<<14),0);
+        let fallback=keyboard_label(2,1,3);
+        assert!(fallback.contains("Stock") && fallback.contains("requested Hoek Mod") && fallback.contains("hook failed"));
+        assert!(keyboard_label(3,3,2).contains("hook installed"));
+    }
     #[test]fn configured_chord_labels(){
         assert_eq!(shortcut(11,0x51),"Win+Ctrl+Alt+Q");
         assert_eq!(shortcut(8,0x20),"Win+Space");
+        assert_eq!(shortcut(16,0x44),"Hoek+D");
+        assert_eq!(shortcut(16|2,0x25),"Hoek+Ctrl+Left");
         assert_eq!(shortcut(3,0x25),"Ctrl+Alt+Left");
         assert_eq!(shortcut(4,0x87),"Shift+F24");
     }

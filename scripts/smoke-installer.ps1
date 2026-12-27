@@ -22,6 +22,9 @@ try {
     foreach ($wallpaper in 'graphite.jpg','amber.jpg','monolith.jpg') {
         if (-not (Test-Path -LiteralPath (Join-Path $dir "wallpapers/$wallpaper"))) { throw "Missing bundled wallpaper: $wallpaper" }
     }
+    foreach ($notice in 'NATIVE_DESKTOPS.md','DEPENDENCIES.md') {
+        if (-not (Test-Path -LiteralPath (Join-Path $dir "docs/$notice"))) { throw "Missing third-party license/provenance notice: $notice" }
+    }
     if ((Get-ItemProperty $reg).InstallLocation -ne $dir) { throw 'Wrong per-user registration' }
     # A missing registered recovery executable must block setup AND uninstall,
     # leaving existing registry/files/config intact. Only temporarily rename our

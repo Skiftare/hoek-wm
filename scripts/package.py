@@ -24,7 +24,7 @@ def main():
         (stage/'wallpapers').mkdir()
         for name in ('graphite.jpg','amber.jpg','monolith.jpg'):
             shutil.copyfile(ROOT/'wallpapers'/name,stage/'wallpapers'/name)
-        for rel in ['ARCHITECTURE.md','docs/VALIDATION.md','docs/RELEASES.md','docs/COMPATIBILITY.md']:
+        for rel in ['ARCHITECTURE.md','docs/VALIDATION.md','docs/RELEASES.md','docs/COMPATIBILITY.md','docs/NATIVE_DESKTOPS.md','docs/DEPENDENCIES.md']:
             shutil.copyfile(ROOT/rel,stage/rel)
         readme=(ROOT/'README.md').read_text(encoding='utf-8')
         (stage/'README.md').write_text(readme.replace('(crates/hoek-config/config.example.toml)','(hoek.example.toml)'),encoding='utf-8')

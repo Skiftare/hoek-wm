@@ -1,4 +1,10 @@
-//! Event-driven Hoek Win32 host; the Explorer shell and DWM remain untouched.
+//! Event-driven Hoek Win32 host; opt-in logical input and native desktop adapter.
+#[cfg(any(windows, test))]
+mod input;
+#[cfg(any(windows, test))]
+pub mod desktops;
+#[cfg(any(windows, test))]
+mod desktop_policy;
 #[cfg(any(windows, test))]
 mod ack;
 #[cfg(any(windows, test))]
