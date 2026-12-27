@@ -195,7 +195,10 @@ impl Drop for Owner{
         unsafe{
             if self.was_enabled && IsWindow(self.parent)!=0{
                 EnableWindow(self.parent,1);
-                if IsWindow(self.focus)!=0{SetFocus(self.focus);}
+                if GetForegroundWindow()==self.parent&&IsWindow(self.focus)!=0
+                    &&(self.focus==self.parent||IsChild(self.parent,self.focus)!=0){
+                    SetFocus(self.focus);
+                }
             }
         }
     }

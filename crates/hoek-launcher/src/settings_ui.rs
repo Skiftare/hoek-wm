@@ -193,6 +193,7 @@ unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_COMMAND=>{
             let id=(w&0xffff) as i32;
             let code=(w>>16) as u16;
+            if l as HWND!=GetDlgItem(h,id){return 0;}
             if code==BN_CLICKED as u16 && matches!(id,S_APPLY|S_CANCEL){
                 PostMessageW(h,S_ACTION,id as usize,0);
             }else if (code==BN_CLICKED as u16 && matches!(id,S_PANEL|S_REPLACE))
@@ -216,6 +217,12 @@ unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             FillRect(w as HDC,&r,if high_contrast(){GetSysColorBrush(COLOR_WINDOW)}else{(*theme).brush});
             return 1;
         }
+        WM_SETTINGCHANGE|WM_SYSCOLORCHANGE=>{
+            InvalidateRect(h,null(),1);
+            for id in S_TITLE..=S_SCALE{
+                let child=GetDlgItem(h,id);if !child.is_null(){InvalidateRect(child,null(),1);}
+            }
+        }
         WM_SIZE=>{layout(h);return 0;}
         WM_DPICHANGED=>{
             let r=&*(l as *const RECT);
@@ -227,10 +234,28 @@ unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     }
     DefWindowProcW(h,msg,w,l)
 }
-struct Owner(HWND);
+struct Owner{parent:HWND,focus:HWND,was_enabled:bool}
+impl Owner{
+    unsafe fn disable(parent:HWND)->Self{
+        let focus=GetFocus();let was_enabled=IsWindowEnabled(parent)!=0;
+        if was_enabled{EnableWindow(parent,0);}
+        Self{parent,focus,was_enabled}
+    }
+}
 impl Drop for Owner{
     fn drop(&mut self){unsafe{
-        if IsWindow(self.0)!=0{EnableWindow(self.0,1);SetForegroundWindow(self.0);SetFocus(GetDlgItem(self.0,ID_SETTINGS));}
+        if self.was_enabled&&IsWindow(self.parent)!=0{
+            EnableWindow(self.parent,1);
+            // Do not steal foreground if the user moved to another app.
+            if GetForegroundWindow()==self.parent&&IsWindow(self.focus)!=0
+                &&(self.focus==self.parent||IsChild(self.parent,self.focus)!=0){
+                SetFocus(self.focus);
+            }
+            // Settings uses a global pump for native combo popups. A parent
+            // DPI layout notification can have been dispatched while modal.
+            // Recompute only parent layout/font, never replay commands.
+            PostMessageW(self.parent,ACTION,0,0);
+        }
     }}
 }
 
@@ -248,11 +273,14 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         let h=CreateWindowExW(WS_EX_CONTROLPARENT,class.as_ptr(),wide("Hoek desktop settings").as_ptr(),
             WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_CLIPCHILDREN,r.left+16,r.top+16,32,32,owner,null_mut(),hinst,(theme as *const Theme).cast());
         if h.is_null(){return Err("Cannot create desktop settings".into());}
+        let mut _reenable:Option<Owner>=None;
         let mut current_font;
         let _owned=Window(h);
         let dpi=GetDpiForWindow(h).max(96);
         let width=dip(550,dpi).min(r.right-r.left);let height=dip(590,dpi).min(r.bottom-r.top);
-        SetWindowPos(h,null_mut(),r.left+(r.right-r.left-width)/2,r.top+(r.bottom-r.top-height)/2,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+        if SetWindowPos(h,null_mut(),r.left+(r.right-r.left-width)/2,r.top+(r.bottom-r.top-height)/2,width,height,SWP_NOZORDER|SWP_NOACTIVATE)==0{
+            return Err("Cannot size desktop settings".into());
+        }
         let square=1i32;DwmSetWindowAttribute(h,33,(&square as *const i32).cast(),4);
         if !high_contrast(){DwmSetWindowAttribute(h,20,(&square as *const i32).cast(),4);}
         control(h,S_TITLE,"STATIC",&format!("Desktop settings\r\n{}",editor.path().display()),0)?;
@@ -298,7 +326,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         add_combo(h,S_WALL,&["Keep current wallpaper","Graphite","Amber","Monolith"],wallpaper)?;
         refresh_info(h);
         current_font=scale_font(h);layout(h);
-        EnableWindow(owner,0);let _reenable=Owner(owner);
+        _reenable=Some(Owner::disable(owner));
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);SetFocus(panel);
         let order=[S_PANEL,S_EDGE,S_SCOPE,S_REPLACE,S_MODE,S_SCALE,S_KEY,S_THEME,S_WALL,S_APPLY,S_CANCEL];
         let mut msg:MSG=std::mem::zeroed();
@@ -306,7 +334,10 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
             let next=GetMessageW(&mut msg,null_mut(),0,0);
             if next<0{return Err("Settings message loop failed".into());}
             if next==0{PostQuitMessage(msg.wParam as i32);return Ok(false);}
-            let key=if msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
+            // Keep the normal global pump for Win32 combo dropdown popups,
+            // but only handle our actual settings HWND/child keyboard input.
+            let modal_input=msg.hwnd==h||IsChild(h,msg.hwnd)!=0;
+            let key=if modal_input&&msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
             let focus=GetFocus();let id=GetDlgCtrlID(focus);
             let dropped=matches!(id,S_EDGE|S_SCOPE|S_MODE|S_KEY|S_THEME|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
             if key==VK_ESCAPE&&!dropped{return Ok(false);}
@@ -316,7 +347,10 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
                 SetFocus(GetDlgItem(h,order[if backwards{(idx+order.len()-1)%order.len()}else{(idx+1)%order.len()}]));
                 continue;
             }
-            if key==VK_RETURN&&matches!(id,S_APPLY|S_CANCEL){PostMessageW(h,S_ACTION,id as usize,0);continue;}
+            if key==VK_RETURN&&matches!(id,S_APPLY|S_CANCEL){
+                if (msg.lParam as usize&(1usize<<30))==0{PostMessageW(h,S_ACTION,id as usize,0);}
+                continue;
+            }
             if msg.hwnd==h&&msg.message==S_ACTION{
                 match msg.wParam as i32{
                     0=>{current_font=scale_font(h);layout(h);}

@@ -154,7 +154,10 @@ impl Drop for Owner{
         unsafe{
             if self.was_enabled && IsWindow(self.parent)!=0{
                 EnableWindow(self.parent,1);
-                if IsWindow(self.focus)!=0{SetFocus(self.focus);}
+                if GetForegroundWindow()==self.parent&&IsWindow(self.focus)!=0
+                    &&(self.focus==self.parent||IsChild(self.parent,self.focus)!=0){
+                    SetFocus(self.focus);
+                }
             }
         }
     }
@@ -175,6 +178,7 @@ pub(super) unsafe fn edit(parent:HWND,theme:&Theme,cfg:&hoek_config::LauncherCon
         WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,work.left,work.top,32,32,parent,
         null_mut(),hinst,(theme as *const Theme).cast());
     if h.is_null(){return Err("Cannot create pin editor.".into());}
+    let mut _owner:Option<Owner>=None;
     let mut font;
     let _window=Window(h);
     let dpi=GetDpiForWindow(h).max(96);
@@ -204,7 +208,7 @@ pub(super) unsafe fn edit(parent:HWND,theme:&Theme,cfg:&hoek_config::LauncherCon
     layout(h,p)?;
     let mut revision=0usize;
     refresh(list,status,&working,live,notice,0,&mut revision)?;
-    let _owner=Owner::disable(parent);
+    _owner=Some(Owner::disable(parent));
     ShowWindow(h,SW_SHOW);
     SetActiveWindow(h);SetFocus(list);
     let order=[list,remove,up,down,apply,cancel];
