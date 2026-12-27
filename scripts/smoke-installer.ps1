@@ -8,6 +8,7 @@ $programs = [Environment]::GetFolderPath('Programs')
 $menu = Join-Path $programs 'Hoek'
 if ((Test-Path $reg) -or (Test-Path $profileDir) -or (Test-Path $menu)) { throw 'Existing state: refusing installer smoke test' }
 $cfg = Join-Path $profileDir 'config.toml'
+$uninstallProbe = Join-Path $env:RUNNER_TEMP ('hoek-uninstall-probe-' + [guid]::NewGuid().ToString('N') + '.exe')
 New-Item -ItemType Directory $profileDir | Out-Null
 Set-Content -LiteralPath $cfg -Value 'test_marker = "keep"' -NoNewline
 try {
@@ -25,6 +26,10 @@ try {
     # A missing registered recovery executable must block setup AND uninstall,
     # leaving existing registry/files/config intact. Only temporarily rename our
     # own freshly-installed fixture, never a user's files.
+    # NSIS docs Appendix D: the launcher stub cannot propagate the child's exit
+    # code. Run an exact CI-only copy with _?= as the last unquoted parameter
+    # so we can actually assert the uninstaller's errorlevel.
+    Copy-Item -LiteralPath (Join-Path $dir 'Uninstall.exe') -Destination $uninstallProbe
     $session = Join-Path $dir 'hoek-session.exe'
     $held = Join-Path $dir 'hoek-session.qa-held'
     $asset = Join-Path $dir 'wallpapers/graphite.jpg'
@@ -36,13 +41,16 @@ try {
             -not (Test-Path -LiteralPath $held) -or (Get-ItemProperty $reg).InstallLocation -ne $dir) {
             throw 'Unsafe upgrade: replacement proceeded without the existing recovery tool'
         }
-        $blockedUninstall = Start-Process -FilePath (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
-        if ($blockedUninstall.ExitCode -eq 0 -or -not (Test-Path $reg) -or
-            -not (Test-Path -LiteralPath $held) -or -not (Test-Path -LiteralPath $asset) -or
-            (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ne $assetHash -or
-            (Get-Content -LiteralPath $cfg -Raw) -ne 'test_marker = "keep"') {
-            throw 'Unsafe uninstall: recovery assets or user state were removed'
-        }
+        $blockedUninstall = Start-Process -FilePath $uninstallProbe -ArgumentList "/S _?=$dir" -Wait -PassThru
+        Write-Host "Blocked direct uninstall exit=$($blockedUninstall.ExitCode)"
+        if ($blockedUninstall.ExitCode -eq 0) { throw 'Direct uninstall: missing recovery tool was not reported as failure' }
+        if (-not (Test-Path $reg)) { throw 'Unsafe uninstall removed registry state' }
+        if ((Get-ItemProperty $reg).InstallLocation -ne $dir) { throw 'Unsafe uninstall changed registry location' }
+        if (-not (Test-Path -LiteralPath $held)) { throw 'Unsafe uninstall removed held recovery fixture' }
+        if (-not (Test-Path -LiteralPath $asset)) { throw 'Unsafe uninstall removed bundled wallpaper' }
+        if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ne $assetHash) { throw 'Unsafe uninstall modified bundled wallpaper' }
+        if ((Get-Content -LiteralPath $cfg -Raw) -ne 'test_marker = "keep"') { throw 'Unsafe uninstall modified config' }
+        Write-Host 'Unsafe upgrade/uninstall fixture blocked; registry/assets/config preserved.'
     } finally {
         if ((Test-Path -LiteralPath $held) -and -not (Test-Path -LiteralPath $session)) {
             Move-Item -LiteralPath $held -Destination $session
@@ -76,6 +84,8 @@ try {
     if ((Test-Path $reg) -or (Test-Path (Join-Path $dir 'hoek-session.exe')) -or (Test-Path $menu)) { throw 'Uninstall incomplete' }
     if ((Get-Content -LiteralPath $cfg -Raw) -ne 'test_marker = "keep"') { throw 'User configuration was changed' }
 } finally {
+    # The direct-uninstaller copy is a uniquely named fixture outside the install directory.
+    if (Test-Path -LiteralPath $uninstallProbe) { Remove-Item -LiteralPath $uninstallProbe -Force }
     # This profile did not exist before the test, but remove only our sentinel and test trust config.
     if (Test-Path $cfg) { Remove-Item -LiteralPath $cfg -Force }
     $trust=Join-Path $profileDir 'update.conf'
