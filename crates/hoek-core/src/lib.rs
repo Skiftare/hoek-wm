@@ -115,7 +115,7 @@ impl Layout {
         let old=c.width(inner,self.percent);let next=(old+i64::from(delta_px)).clamp(1,inner);
         if old==next{return false;} c.fixed_width=Some(next as i32);true
     }
-    /// O(columns log columns + tiles), on demand. Maximize usable complete columns
+    /// O(columns + tiles), on demand. Maximize usable complete columns
     /// without cropping the focused tile; preserve the nearest preferred camera offset.
     pub fn placements(&mut self,area:Rect)->Vec<Placement>{
         let gap=i64::from(self.gap);
@@ -175,30 +175,44 @@ fn choose_scroll(spans:&[(i64,i64)],selected:usize,vw:i64,gap:i64,preferred:i64)
     for &(l,r) in spans{
         prefix.push(prefix.last().copied().unwrap().saturating_add(r.saturating_sub(l)));
     }
-    let score=|s:i64|{
-        let screen_start=s.saturating_sub(gap);
-        let screen_end=s.saturating_add(vw).saturating_add(gap);
-        let first=spans.partition_point(|&(l,_)|l<screen_start);
-        let after=spans.partition_point(|&(_,r)|r<=screen_end);
+    let make_score=|s:i64,first:usize,after:usize|{
         let count=after.saturating_sub(first);
         let pixels=if count==0{0}else{prefix[after].saturating_sub(prefix[first])};
-        // Left-most gives a deterministic last tie, after nearest preferred.
         (pixels,count,std::cmp::Reverse(s.abs_diff(preferred)),std::cmp::Reverse(s))
     };
-    let mut best=preferred;let mut best_score=score(best);
+    let p_start=preferred.saturating_sub(gap);
+    let p_end=preferred.saturating_add(vw).saturating_add(gap);
+    let mut best=preferred;
+    let mut best_score=make_score(preferred,spans.partition_point(|&(l,_)|l<p_start),
+        spans.partition_point(|&(_,r)|r<=p_end));
+    // The full-column score changes only when a column enters or leaves the
+    // real work area. Both boundary streams are sorted along the rail. Merge
+    // them, tracking first/after indices monotonically instead of performing
+    // two searches per candidate (linear time even with numerous columns).
+    let mut first=0usize;let mut after=0usize;
     let mut consider=|candidate:i64|{
-        let candidate=candidate.clamp(low,high);
-        let value=score(candidate);
-        if value>best_score{best=candidate;best_score=value;}
+        let s=candidate.clamp(low,high);
+        let screen_start=s.saturating_sub(gap);
+        let screen_end=s.saturating_add(vw).saturating_add(gap);
+        while first<spans.len() && spans[first].0<screen_start{first+=1;}
+        while after<spans.len() && spans[after].1<=screen_end{after+=1;}
+        let value=make_score(s,first,after);
+        if value>best_score{best=s;best_score=value;}
     };
-    consider(low);consider(high);
-    for &(l,r) in spans {
-        // Physical screen edges; padded edges are additional stable options.
-        consider(l.saturating_add(gap));
-        consider(r.saturating_sub(vw).saturating_sub(gap));
-        consider(l);
-        consider(r.saturating_sub(vw));
+    consider(low);
+    let mut left=0usize;let mut right=0usize;
+    while left<spans.len() || right<spans.len(){
+        let a=spans.get(left).map(|p|p.0.saturating_add(gap));
+        let b=spans.get(right).map(|p|p.1.saturating_sub(vw).saturating_sub(gap));
+        match(a,b){
+            (Some(x),Some(y)) if x<=y=>{consider(x);left+=1;}
+            (Some(_),Some(y))=>{consider(y);right+=1;}
+            (Some(x),None)=>{consider(x);left+=1;}
+            (None,Some(y))=>{consider(y);right+=1;}
+            (None,None)=>break,
+        }
     }
+    consider(high);
     best
 }
 fn axis(length:i64,gap:i64)->(i64,i64){let len=length.max(0);let g=gap.min((len-1).max(0)/2);(g,len-2*g)}
@@ -218,6 +232,25 @@ mod camera_tests{
     }
     #[test]fn keeps_current_camera_when_equally_useful(){
         assert_eq!(choose_scroll(&[(0,100),(110,210),(220,320)],1,210,10,5),5);
+    }
+    #[test]fn linear_camera_matches_exhaustive_search(){
+        let mut rng=7u32;
+        let mut next=||{rng=rng.wrapping_mul(1664525).wrapping_add(1013904223);rng};
+        for _ in 0..750{
+            let vw=1+i64::from(next()%100);let gap=i64::from(next()%15);
+            let n=1+(next()%16)as usize;let mut spans=Vec::new();let mut end=0i64;
+            for _ in 0..n{let l=end;end=l+1+i64::from(next()%(vw as u32));spans.push((l,end));end+=gap;}
+            let selected=(next()as usize)%n;let prior=i64::from(next())%(end+1);
+            let (l,r)=spans[selected];let low=(r-vw).max(0);let high=l.min((spans.last().unwrap().1-vw).max(0));
+            let prefer=prior.clamp(low,high);
+            let score=|s:i64|{
+                let mut pixels=0i64;let mut count=0usize;
+                for &(a,b) in &spans{if a>=s-gap&&b<=s+vw+gap{pixels+=b-a;count+=1;}}
+                (pixels,count,std::cmp::Reverse(s.abs_diff(prefer)),std::cmp::Reverse(s))
+            };
+            let expected=(low..=high).max_by_key(|&s|score(s)).unwrap();
+            assert_eq!(choose_scroll(&spans,selected,vw,gap,prior),expected);
+        }
     }
     #[test]fn extreme_rail_and_zero_width_are_safe(){
         let m=i64::MAX-1;

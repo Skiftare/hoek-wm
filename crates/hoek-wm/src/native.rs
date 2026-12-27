@@ -384,14 +384,33 @@ fn recover_inactive()->Result<(),String>{
         let mut errors=Vec::new();
         // Recovery geometry uses the same physical per-monitor DPI coordinates.
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)==0{SetProcessDPIAware();}
-        match crate::recovery::emergency_restore(){
-            Ok(report)=>{
-                println!("Window recovery: restored {}, released {}, stale {}, pending {}",report.restored,report.released,report.stale,report.pending);
-                if report.pending!=0{errors.push(format!("{} window records remain pending",report.pending));}
+        // A crash can leave a Hoek AppBar alive. Close only the validated Hoek
+        // components; never force termination or recover against a reserved area.
+        let panel_result=close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,2000);
+        let launcher_result=close_component("HoekLauncherWindow",&["hoek-launcher.exe"],WM_CLOSE,2000);
+        let panel_ok=panel_result.is_ok();
+        if let Err(e)=panel_result{errors.push(e);}
+        if let Err(e)=launcher_result{errors.push(e);}
+        let taskbar_result=crate::taskbar::recover_pending();
+        let taskbar_ok=taskbar_result.is_ok();
+        if let Err(e)=taskbar_result{errors.push(format!("Taskbar recovery: {e}"));}
+        if panel_ok && taskbar_ok {
+            match crate::recovery::emergency_restore(){
+                Ok(report)=>{
+                    println!("Window recovery: restored {}, released {}, stale {}, pending {}, ambiguous {}",report.restored,report.released,report.stale,report.pending,report.ambiguous);
+                    if report.pending!=0{
+                        errors.push(format!("{} window records remain pending",report.pending));
+                        if report.ambiguous!=0{
+                            let examples=report.ambiguous_examples.iter().map(|(hwnd,pid)|format!("PID {pid}, HWND {hwnd:#x}")).collect::<Vec<_>>().join("; ");
+                            errors.push(format!("{} minimized/hidden windows could be user-controlled. Hoek did not restore them automatically. Restore/show them yourself or close them normally, then rerun --recover. {examples}",report.ambiguous));
+                        }
+                    }
+                }
+                Err(e)=>errors.push(format!("Window recovery: {e}")),
             }
-            Err(e)=>errors.push(format!("Window recovery: {e}")),
+        } else {
+            errors.push("Window recovery postponed until Hoek's panel and native taskbar are restored".into());
         }
-        if let Err(e)=crate::taskbar::recover_pending(){errors.push(format!("Taskbar recovery: {e}"));}
         if let Err(e)=crate::wallpaper::recover_pending(){errors.push(format!("Wallpaper recovery: {e}"));}
         CloseHandle(lock);
         if errors.is_empty(){Ok(())}else{Err(errors.join("\n"))}
@@ -524,10 +543,11 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let panel_enabled=with_panel && cfg.panel.enabled;
     let replace_taskbar=panel_enabled && cfg.desktop.replace_taskbar;
     let mut wallpaper=crate::wallpaper::SessionWallpaper::start(if with_panel{cfg.desktop.wallpaper.asset_name()}else{None})?;
+    let mut mgr=Manager::new(cfg,path.clone(),journal);
+    mgr.capture_initial();
     let owned_panel=if panel_enabled{launch_panel(path.as_deref())?}else{None};
     if replace_taskbar{wait_panel()?;}
     let mut taskbar=crate::taskbar::SessionTaskbar::start(replace_taskbar)?;
-    let mut mgr=Manager::new(cfg,path.clone(),journal);
     let ws=unsafe{RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr())};
     let status=unsafe{RegisterWindowMessageW(os::wide("Hoek.StatusChanged.v1").as_ptr())};
     let mut published=0;
@@ -605,8 +625,6 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     }
     control.stop_input();
     drop(owned_panel);
-    let n = mgr.shutdown();
-    drop(mgr);
     let stopped_panel =
         close_component("HoekPanelWindow", &["hoek-panel.exe"], WM_CLOSE, 1000).is_ok();
     let stopped_launcher =
@@ -614,6 +632,10 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let taskbar_result=taskbar.restore();
     if let Err(e)=&taskbar_result {eprintln!("hoek-wm: taskbar restoration incomplete: {e}");}
     drop(taskbar);
+    // AppBar is gone and the original taskbar preference is restored before
+    // normal window placements are issued. Keep the journal if that failed.
+    let n=if stopped_panel && taskbar_result.is_ok(){mgr.shutdown()}else{mgr.defer_recovery()};
+    drop(mgr);
     let wallpaper_result=wallpaper.restore();
     if let Err(e)=&wallpaper_result {eprintln!("hoek-wm: wallpaper restoration incomplete: {e}");}
     drop(wallpaper);

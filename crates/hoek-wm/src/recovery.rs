@@ -40,8 +40,19 @@ struct Record {
 impl Record {
     fn owns_geometry(&self,live:Option<Rect>,iconic:bool,zoomed:bool,visible:bool,cloaked:bool)->bool {
         if !visible||cloaked||zoomed{return false;}
-        if iconic{return self.parked;}
+        // A crash cannot distinguish an old Hoek minimize from a user
+        // restoring and minimizing the same HWND again. Never auto-unminimize
+        // an iconic window in emergency recovery.
+        if iconic{return false;}
         live.is_some() && (live==self.tile || live==self.previous_tile)
+    }
+    /// A geometry-changing record whose window is currently minimized or
+    /// unavailable cannot prove present ownership of its old placement.
+    /// Even a park-time normal-rect fingerprint would not distinguish a
+    /// user restoring and re-minimizing at the same rectangle.
+    fn defer_geometry(&self,iconic:bool,visible:bool,cloaked:bool)->bool {
+        (self.parked || self.tile.is_some() || self.previous_tile.is_some())
+            && (iconic || !visible || cloaked)
     }
     fn owns_corner(&self,current:Option<u32>)->bool {
         self.corner.is_some_and(|(original,target)| original!=target&&current==Some(target))
@@ -284,7 +295,12 @@ mod native {
         }
     }
     #[derive(Default,Debug)]
-    pub struct RecoveryReport{pub restored:usize,pub released:usize,pub stale:usize,pub pending:usize}
+    pub struct RecoveryReport{
+        pub restored:usize,pub released:usize,pub stale:usize,pub pending:usize,
+        /// Tagged windows with ambiguous minimized/hidden state. Pending is
+        /// inclusive of this count. Each identifier is local-only HWND/PID.
+        pub ambiguous:usize,pub ambiguous_examples:Vec<(u64,u32)>,
+    }
     struct Job{key:u64,placement:Option<WINDOWPLACEMENT>,corner:Option<u32>}
     /// CLI only; acquire the daemon session singleton BEFORE invoking this,
     /// even though the journal itself is exclusively locked. No forced process
@@ -302,8 +318,18 @@ mod native {
             let id=key as usize;
             // Targets are DWM visible frame coordinates, not raw GetWindowRect
             // (which includes invisible resize margins on modern Windows).
+            let iconic=os::iconic(id);let visible=os::visible(id);let cloaked=os::cloaked(id);
+            if r.defer_geometry(iconic,visible,cloaked){
+                // Do not write a placement, unminimize, uncloak or forget.
+                // User can restore the window normally, then rerun recovery;
+                // closing it normally also allows stale identity retirement.
+                report.ambiguous+=1;
+                report.pending+=1;
+                if report.ambiguous_examples.len()<8{report.ambiguous_examples.push((key,r.owner.pid));}
+                continue;
+            }
             let live=[r.tile,r.previous_tile].into_iter().flatten().find(|&rect|os::matches_frame(id,rect));
-            let geometry=r.owns_geometry(live,os::iconic(id),os::zoomed(id),os::visible(id),os::cloaked(id));
+            let geometry=r.owns_geometry(live,iconic,os::zoomed(id),visible,cloaked);
             let target=geometry.then(||os::restoration(id,&placement(r.original),false));
             let corner=r.owns_corner(os::get_attr(id,os::CORNER)).then(||r.corner.unwrap().0);
             if target.is_none()&&corner.is_none(){report.released+=1;forget.push(key);continue;}
@@ -366,6 +392,20 @@ mod tests{
         assert!(decode(&b).is_err());
         b[8..12].copy_from_slice(&((MAX_RECORDS+1) as u32).to_le_bytes());assert!(decode(&b).is_err());
     }
+    #[test]fn retain_ambiguous_minimize_or_hidden_geometry(){
+        let mut r=record();
+        // User minimize after a normal tile also needs conservative handling.
+        assert!(!r.parked && r.defer_geometry(true,true,false));
+        // A parked/hidden window might later be shown by the user.
+        r.parked=true;
+        assert!(r.defer_geometry(false,false,false));
+        assert!(r.defer_geometry(false,true,true));
+        assert!(r.defer_geometry(true,true,false));
+        assert!(!r.defer_geometry(false,true,false));
+        // Mere admission with no geometry mutation must not lock startup.
+        r.parked=false;r.tile=None;r.previous_tile=None;
+        assert!(!r.defer_geometry(true,false,true));
+    }
     #[test]fn do_not_reposition_unowned_state(){
         let mut r=record();let rect=r.tile;
         assert!(r.owns_geometry(rect,false,false,true,false));
@@ -375,7 +415,8 @@ mod tests{
         assert!(!r.owns_geometry(rect,false,true,true,false));
         assert!(!r.owns_geometry(rect,false,false,false,false));
         assert!(!r.owns_geometry(rect,false,false,true,true));
-        r.parked=true;assert!(r.owns_geometry(None,true,false,true,false));assert!(!r.owns_geometry(None,true,false,false,false));
+        r.parked=true;assert!(!r.owns_geometry(None,true,false,true,false));assert!(!r.owns_geometry(None,true,false,false,false));
+        assert!(r.defer_geometry(true,true,false));assert!(r.defer_geometry(false,false,false));assert!(r.defer_geometry(false,true,true));
         assert!(r.owns_corner(Some(1)));assert!(!r.owns_corner(Some(2)));
     }
 }

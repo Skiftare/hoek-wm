@@ -99,7 +99,7 @@ impl Manager {
     pub fn status(&self)->(Id,usize){
         let desk=(self.monitor,self.active(self.monitor));
         let fg=os::fg();
-        let focused=self.managed.get(&fg).filter(|w|w.claimed && w.in_layout && !w.floating && !w.parked && w.desk==desk).map_or(0,|_|fg);
+        let focused=self.managed.get(&fg).filter(|w|w.claimed && w.in_layout && !w.floating && !w.parked && w.desk==desk && self.journal.owns(fg)==Some(true)).map_or(0,|_|fg);
         let count=self.managed.values().filter(|w|w.claimed && w.in_layout && !w.floating && w.desk==desk).count();
         (focused,count)
     }
@@ -190,6 +190,7 @@ impl Manager {
                     if let Err(e)=self.journal.record_corner(id,prev,want){
                         eprintln!("hoek-wm: corner journal failed: {e}");return false
                     }
+                    if self.journal.owns(id)!=Some(true){return false}
                     w.original_corner=Some(prev);
                     os::set_attr(id,os::CORNER,want);
                 }
@@ -204,10 +205,15 @@ impl Manager {
             && os::fullscreen(id, w.desk.0)
             && !w.last_rect.is_some_and(|r|os::matches_frame(id,r))
             && !matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
+        let live_owned=w.last_rect.is_some_and(|r|os::matches_frame(id,r))
+            || matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
+        let changed_after_ack=w.moved && !w.parked && !w.delivery.pending()
+            && !os::iconic(id) && !os::zoomed(id) && !live_owned;
+        if changed_after_ack{return None}
         match policy(
             w.moved,
             w.parked,
-            os::visible(id),
+            os::visible(id) && !os::cloaked(id),
             external_full,
             os::zoomed(id),
         ) {
@@ -255,25 +261,33 @@ impl Manager {
             if target.is_none() && corner.is_none(){complete.push(id);}
             else{jobs.push((id,target,corner));}
         }
-        for pass in 0..3 {
-            if jobs.is_empty(){break}
-            for (id,placement,corner) in &jobs{
-                if self.journal.owns(*id)!=Some(true){continue}
-                if let Some(value)=corner{os::set_attr(*id,os::CORNER,*value);}
-                if let Some(p)=placement{if pass==0 || !os::restored(*id,p){os::restore(*id,p);}}
+        let expected_corner=os::corner(self.cfg.appearance.radius_px);
+        // Issue one compensation per job; subsequent bounded rounds observe only,
+        // so a manual user change made while releasing will not be overwritten.
+        for (id,placement,corner) in &jobs{
+            if self.journal.owns(*id)!=Some(true){continue}
+            if let Some(value)=corner{
+                if os::get_attr(*id,os::CORNER)==Some(expected_corner){os::set_attr(*id,os::CORNER,*value);}
             }
+            if self.journal.owns(*id)==Some(true){if let Some(p)=placement{os::restore(*id,p);}}
+        }
+        for _ in 0..3 {
+            if jobs.is_empty(){break}
             std::thread::sleep(Duration::from_millis(150));
             jobs.retain(|(id,p,c)|match self.journal.owns(*id){
                 Some(false)=>{complete.push(*id);false},
                 None=>true,
                 Some(true)=>{
-                    let done=p.as_ref().is_none_or(|p|os::restored(*id,p)) && c.is_none_or(|v|os::get_attr(*id,os::CORNER)==Some(v));
+                    let done=p.as_ref().is_none_or(|p|os::restored(*id,p)) && c.is_none_or(|original|os::get_attr(*id,os::CORNER).is_some_and(|actual|actual==original || actual!=expected_corner));
                     if done{complete.push(*id);}!done
                 }
             });
         }
         unresolved+=jobs.len();
-        // If a float release could not be acknowledged, let explicit recovery check the\n        // live target again later instead of fighting user changes during shutdown.\n        for &id in ids {if !complete.contains(&id){if let Some(w)=self.managed.get_mut(&id){if w.claimed{w.release_blocked=true;}}}}\n        for id in complete{
+        // If a float release could not be acknowledged, let explicit recovery check the
+        // live target again later instead of fighting user changes during shutdown.
+        for &id in ids {if !complete.contains(&id){if let Some(w)=self.managed.get_mut(&id){if w.claimed{w.release_blocked=true;}}}}
+        for id in complete{
             match self.journal.forget(id){
                 Ok(())=>if let Some(w)=self.managed.get_mut(&id){w.claimed=false;w.release_blocked=false;w.original_corner=None;Self::clear_restoration(w);},
                 Err(e)=>{eprintln!("hoek-wm: cannot complete recovery journal: {e}");if let Some(w)=self.managed.get_mut(&id){w.release_blocked=true;}unresolved+=1;}
@@ -289,6 +303,17 @@ impl Manager {
         let mut n=self.release_many(&ids);
         if n==0 && self.journal.has_pending(){n=1;}
         n
+    }
+    /// Capture pre-session geometry before a panel reserves work area or changes
+    /// taskbar auto-hide. No positioning or parking occurs in this phase.
+    pub fn capture_initial(&mut self){
+        for id in os::windows(){self.adopt(id);}
+    }
+    /// When a shell work-area restore failed, leave the durable journal intact
+    /// rather than setting normal rectangles against the wrong desktop geometry.
+    pub fn defer_recovery(&mut self)->usize{
+        self.stopped=true; self.focus=None;
+        usize::from(self.journal.has_pending())
     }
     pub fn reconcile(&mut self, discover: bool, foreground_event: bool, drag_done: Option<Id>) {
         let mut ids: Vec<Id> = self.managed.keys().copied().collect();
@@ -433,7 +458,10 @@ impl Manager {
                 };
                 match target {
                     Target::Park => {
-                        if !w.parked && iconic && !recover {
+                        // An already-iconic nonparked window was minimized by
+                        // the user/OS, not by us. Never write "owned park".
+                        if !w.parked && iconic {
+                            w.delivery.reset();
                             continue;
                         }
                         if !w.parked {
@@ -454,6 +482,7 @@ impl Manager {
                     }
                     Target::Tile(rect) => {
                         if !w.parked && iconic && !recover {
+                            w.delivery.reset();
                             continue;
                         }
                         let reversing = w.parked && w.delivery.wanted == Some(Target::Park);
@@ -471,11 +500,12 @@ impl Manager {
                             }
                             Step::Send => {
                                 if let Err(e)=self.journal.record_tile(id,rect){eprintln!("hoek-wm: tile journal failed: {e}");failed.push(id);continue;}
+                                if self.journal.owns(id)!=Some(true){failed.push(id);continue;}
                                 if w.parked {w.unpark_wait=Some(now+Duration::from_millis(125));}
                                 if w.parked || recover {
                                     os::unpark(id);
                                 }
-                                if !iconic && os::position(id, rect) {
+                                if !iconic && self.journal.owns(id)==Some(true) && os::position(id, rect) {
                                     w.moved = true;
                                 }
                             }
