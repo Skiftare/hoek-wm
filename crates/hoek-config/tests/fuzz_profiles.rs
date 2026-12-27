@@ -235,6 +235,31 @@ fn only_config(path: &Path) {
         "Apply left an unexpected temporary file");
 }
 
+/// Changed Apply intentionally leaves one persistent zero-byte advisory
+/// lock. No staging files or other side effects may remain.
+fn after_changed_apply(path: &Path, config_exists: bool) {
+    let parent = path.parent().unwrap();
+    let lock = parent.join(".hoek-config-write.lock");
+    let metadata = fs::symlink_metadata(&lock).unwrap();
+    assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+    assert_eq!(metadata.len(), 0, "settings lock must contain no user data");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        assert_eq!(metadata.file_attributes() & 0x400, 0,
+            "settings lock may not be a reparse point");
+    }
+    let mut expected = vec![lock.file_name().unwrap().to_os_string()];
+    if config_exists {
+        expected.push(path.file_name().unwrap().to_os_string());
+    }
+    expected.sort();
+    let mut names = fs::read_dir(parent)
+        .unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, expected, "Apply left an unexpected temporary file");
+}
+
 #[test]
 fn invalid_malformed_bom_and_unknown_input_are_not_rewritten() {
     for source in [
@@ -267,7 +292,7 @@ fn competing_editors_and_deleted_snapshot_are_not_clobbered() {
     stale.wallpaper = Wallpaper::Amber;
     assert!(second.apply(stale).is_err());
     assert_eq!(fs::read(&path).unwrap(), committed);
-    only_config(&path);
+    after_changed_apply(&path, true);
 
     let mut third = SettingsEditor::open(Some(&path)).unwrap();
     fs::remove_file(&path).unwrap();
@@ -275,7 +300,7 @@ fn competing_editors_and_deleted_snapshot_are_not_clobbered() {
     attempted.keyboard_profile = KeyboardProfile::F24Mod;
     assert!(third.apply(attempted).is_err());
     assert!(!path.exists(), "stale editor recreated removed config");
-    assert!(fs::read_dir(path.parent().unwrap()).unwrap().next().is_none());
+    after_changed_apply(&path, false);
 }
 
 #[test]
@@ -307,7 +332,7 @@ fn rejected_combined_settings_apply_has_no_partial_side_effects() {
     assert_eq!(config.hotkeys.profile, KeyboardProfile::Stock);
     assert!(!config.desktop.replace_taskbar);
     assert_invariants(&config);
-    only_config(&path);
+    after_changed_apply(&path, true);
 }
 
 #[test]
