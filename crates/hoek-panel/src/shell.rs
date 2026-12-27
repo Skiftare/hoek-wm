@@ -261,14 +261,15 @@ pub fn run() -> Result<(), String> {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).is_null() {
             SetProcessDPIAware();
         }
-        // Phase A: explicit all scope or an explicit resolved extra monitor
-        // uses the new keep-native host. Primary defaults retain the 0.1.x ABI.
+        // Phase A: explicit monitor preferences use the event-driven keep-native
+        // host, including disconnected rules for future hotplug. Plain primary
+        // defaults retain the 0.1.x ABI.
         let prefs=cfg.panel.monitor_prefs();
         if prefs.scope==hoek_config::PanelScope::All || !prefs.monitors.is_empty() {
             let topology=monitor_native::snapshot(&cfg,&prefs,GetModuleHandleW(null()))?;
             let extra=topology.monitors().any(|m|!m.primary &&
                 matches!(m.policy,crate::monitor_model::PanelPolicy::Enabled{..}));
-            if prefs.scope==hoek_config::PanelScope::All || extra {
+            if prefs.scope==hoek_config::PanelScope::All || extra || !cfg.desktop.replace_taskbar {
                 if cfg.desktop.replace_taskbar {
                     return Err("Phase A multi-monitor panels require native Windows taskbars to stay unchanged.".into());
                 }
