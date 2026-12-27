@@ -17,8 +17,11 @@ harness exercises the policy and journal record model on Linux; the Windows
 runner only compiles and links the same test target, without executing any of
 its tests. The native lock fixtures require a verified ordinary disposable
 Windows GUI account and are not run here.
-The overview harness compiles the model and view together, without linking the
-native panel or core crate.
+The overview/IPC harness compiles the model, view, protocol, frame and pure
+read-only dispatcher together without linking the native panel or core crate.
+The widget harness compiles the schema and built-in data-only widget model.
+Each underlying model's tests are counted only once. No actual pipe, runtime
+listener, widget discovery, DLL, UI or desktop access is exercised.
 The Python inventory tests use only the standard library. No application
 code is executed against Windows; no installer or package is built and no
 artifacts or releases are published. The schema-2 manifest test uses the
@@ -43,6 +46,12 @@ branches and do not merge the branch-only skip change as a release policy.
 - `standalone/protocol_model.rs`: pure version/role/response and state
   validation; no process transport, OS authentication or actual permissions.
 - `standalone/wire_frame.rs`: pure framing rules; no live IPC transport.
+- `standalone/read_only_ipc.rs`: pure one-shot status/overview dispatcher
+  using exact supplied immutable snapshots; no native pipe, listener, OS
+  authentication, production command dispatch or window capture.
+- `standalone/widget_renderer.rs`: built-in data-only widget model and schema
+  authorization/geometry checks. No plugin loader, native rendering or external
+  packages.
 - `standalone/overview_model.rs`: pure overview geometry/selection model;
   no UI, accessibility interaction, capture, or HWND manipulation.
 - `standalone/overview_view.rs` and `overview_harness.rs`: pure overview view
