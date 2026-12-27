@@ -876,3 +876,8 @@ pub use hotkey_editor::{HotkeyEdit, HotkeyEditor, HotkeyPreview, HotkeyRow};
 #[path = "layout_width_editor.rs"]
 mod layout_width_editor;
 pub use layout_width_editor::{LayoutWidthEditor, LayoutWidthOption, LayoutWidthPreview, LayoutWidthSelection};
+
+// Future explicit panel-widget order/selection. Config-only, no live reflow.
+#[path = "panel_widget_editor.rs"]
+mod panel_widget_editor;
+pub use panel_widget_editor::{PanelWidgetEditor, PanelWidgetPreview, PanelWidgetSelection};

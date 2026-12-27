@@ -1,7 +1,7 @@
 # Working source milestone toward Hoek 3.0
 
 Branch: experimental source development toward 3.0; numeric workspace
-version **0.5.1**. This is not a released product, a stable API/SDK, a
+version **0.5.2**. This is not a released product, a stable API/SDK, a
 production-ready desktop or an installer candidate. The earlier 0.3.0
 source-only distribution gates remain unconditional.
 
@@ -58,10 +58,22 @@ right: battery/clock), or omit descriptors. An empty list suppresses the
 built-in strip including workspace pills; host Apps, Deactivate, focused
 caption and date remain separate as available. Unknown IDs, duplicates
 and cross-group ordering are rejected, not silently rearranged. The top
-panel remains the previous legacy rendering path. Custom selection is
-TOML-only; it does not add a GUI editor, a plugin loader or a live
-configuration mutation. These are source capabilities to verify, not
-permission to start an unreviewed runtime.
+panel remains the previous legacy rendering path. In the 0.5.1 source slice custom selection is
+TOML-only; it adds no GUI editor, plugin loader or live configuration
+mutation. These are source capabilities, not permission to start an
+unreviewed runtime.
+
+## 0.5.2 source follow-up
+
+Scope for this source increment: typed built-in widget configuration
+editing and the corresponding limited modal UI, plus narrowly reviewed
+safety/recovery corrections. Editing uses explicit Apply and the existing
+atomic/conflict-preserving configuration path; it does not activate or
+restart a session. No plugin loader, arbitrary executable, free-form
+manifest trust, remote endpoint or live runtime mutation is part of the
+widget editor. Record exact integrated tests and review outcome before
+claiming this source slice works, and keep actual GUI/recovery lab tests
+marked NOT RUN until separately authorized.
 
 ## Evidence and gate
 
@@ -87,8 +99,11 @@ passed 341 Linux and 370 Windows tests including Widths UI helper tests,
 source-only guard checks and release-profile compile checking. This is a
 baseline, not a 0.5.0 result. The 0.5.0 source commit `1740467aa6dc6dd7877d73c8f099aac058e35c70` passed
 377 Linux and 406 Windows tests, including built-in widget bridge and
-pure page/publisher tests, and source compile checking. Record the exact
-0.5.1 commit and CI results
+pure page/publisher tests, and source compile checking. The 0.5.1 source
+commit `db5c5ae96a4e5c77dff171233aecaa06c6d5beab` passed 388 Linux/417
+Windows tests, including the TOML widget preferences and their consumer.
+Record the exact
+0.5.2 commit and CI results
 separately from prior prototype test counts. Native panel rendering and widget interaction must be tested
 on ordinary-user disposable Windows 10 and Windows 11 desktops with real
 multi-monitor/DPI/hotplug and restoration cases. Actual maintenance

@@ -37,26 +37,75 @@ struct Record {
     corner:Option<(u32,u32)>,
     parked:bool,
 }
+/// Recovery may observe a coherent native state, but it must never substitute
+/// raw GetWindowRect for the DWM visible frame or interpret a failed attribute
+/// query as a user-owned value.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct LiveEvidence {
+    placement:Option<Placement>,
+    frame:Option<Rect>,
+    iconic:bool,
+    zoomed:bool,
+    visible:bool,
+    cloaked:Option<bool>,
+    corner:Option<u32>,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum RecoveryPlan {
+    Unknown,
+    Ambiguous,
+    Release,
+    Restore{geometry:bool,corner:Option<u32>},
+}
 impl Record {
-    fn owns_geometry(&self,live:Option<Rect>,iconic:bool,zoomed:bool,visible:bool,cloaked:bool)->bool {
-        if !visible||cloaked||zoomed{return false;}
-        // A crash cannot distinguish an old Hoek minimize from a user
-        // restoring and minimizing the same HWND again. Never auto-unminimize
-        // an iconic window in emergency recovery.
-        if iconic{return false;}
-        live.is_some() && (live==self.tile || live==self.previous_tile)
+    fn has_geometry(&self)->bool {
+        self.parked || self.tile.is_some() || self.previous_tile.is_some()
     }
-    /// A geometry-changing record whose window is currently minimized or
-    /// unavailable cannot prove present ownership of its old placement.
-    /// Even a park-time normal-rect fingerprint would not distinguish a
-    /// user restoring and re-minimizing at the same rectangle.
-    fn defer_geometry(&self,iconic:bool,visible:bool,cloaked:bool)->bool {
-        (self.parked || self.tile.is_some() || self.previous_tile.is_some())
-            && (iconic || !visible || cloaked)
+    fn has_corner(&self)->bool {
+        self.corner.is_some_and(|(original,target)| original!=target)
     }
-    fn owns_corner(&self,current:Option<u32>)->bool {
-        self.corner.is_some_and(|(original,target)| original!=target&&current==Some(target))
+    fn plan(&self,live:LiveEvidence)->RecoveryPlan {
+        // A claim with no intended native mutation is safe to retire.
+        if !self.has_geometry()&&!self.has_corner(){return RecoveryPlan::Release;}
+        // No recovery write or retirement on a failed required observation.
+        // A crash cannot distinguish Hoek parking from a user's later minimize.
+        let Some(cloaked)=live.cloaked else{return RecoveryPlan::Unknown;};
+        if live.iconic||!live.visible||cloaked{return RecoveryPlan::Ambiguous;}
+        let Some(p)=live.placement else{return RecoveryPlan::Unknown;};
+        if p.right<=p.left||p.bottom<=p.top{return RecoveryPlan::Unknown;}
+        // GetWindowPlacement reports SW_SHOWNORMAL (1), SW_SHOWMINIMIZED (2)
+        // or SW_SHOWMAXIMIZED (3). Reject inconsistent state observations.
+        if p.show != (if live.zoomed {3} else {1}) {return RecoveryPlan::Unknown;}
+        let geometry=if self.has_geometry(){
+            let Some(frame)=live.frame else{return RecoveryPlan::Unknown;};
+            if frame.width<=0||frame.height<=0{return RecoveryPlan::Unknown;}
+            // A proven different frame or intentional maximize is a user
+            // change. Preserve it; do not fight a user's subsequent move.
+            !live.zoomed && [self.tile,self.previous_tile].into_iter().flatten()
+                .any(|target|crate::frame::matches(target,frame))
+        }else{false};
+        let corner=if self.has_corner(){
+            let Some(current)=live.corner.filter(|&c|c<=3) else{return RecoveryPlan::Unknown;};
+            let (original,target)=self.corner.unwrap();
+            (current==target).then_some(original)
+        }else{None};
+        if geometry||corner.is_some(){RecoveryPlan::Restore{geometry,corner}}else{RecoveryPlan::Release}
     }
+}
+/// A successful asynchronous request isn't proof that Windows restored the
+/// window. Validate the observed normal placement and any issued corner write,
+/// retaining uncertainty until a later explicit retry.
+fn acknowledged(live:LiveEvidence,geometry:Option<Placement>,corner:Option<u32>)->bool {
+    if !live.visible||live.cloaked!=Some(false)||live.iconic{return false;}
+    let Some(actual)=live.placement else{return false;};
+    if actual.right<=actual.left||actual.bottom<=actual.top||
+        actual.show!=(if live.zoomed{3}else{1}){return false;}
+    if let Some(target)=geometry{
+        if live.zoomed||live.frame.is_none_or(|f|f.width<=0||f.height<=0)||
+            [actual.left,actual.top,actual.right,actual.bottom]!=
+            [target.left,target.top,target.right,target.bottom]{return false;}
+    }
+    corner.is_none_or(|want|live.corner==Some(want))
 }
 #[derive(Clone,Debug,Default,Eq,PartialEq)]
 struct State(BTreeMap<u64,Record>);
@@ -313,13 +362,23 @@ mod native {
         pub ambiguous:usize,pub ambiguous_examples:Vec<(u64,u32)>,
     }
     struct Job{key:u64,placement:Option<WINDOWPLACEMENT>,corner:Option<u32>}
+    fn observe(id:usize,r:&Record)->LiveEvidence{
+        LiveEvidence{
+            placement:os::snapshot(id).map(portable),
+            frame:if r.has_geometry(){os::exact_frame_bounds(id)}else{None},
+            iconic:os::iconic(id),zoomed:os::zoomed(id),visible:os::visible(id),
+            // Unknown is not false: fail closed on a failed DWM query.
+            cloaked:os::get_attr(id,14).map(|v|v!=0),
+            corner:if r.has_corner(){os::get_attr(id,os::CORNER)}else{None},
+        }
+    }
     /// CLI only; acquire the daemon session singleton BEFORE invoking this,
     /// even though the journal itself is exclusively locked. No forced process
     /// termination. Any incomplete recovery remains on disk for an explicit retry.
     pub fn emergency_restore()->Result<RecoveryReport>{
         let mut j=NativeJournal::open()?;
         let mut report=RecoveryReport::default();
-        let mut forget=Vec::new();let mut jobs=Vec::new();
+        let mut forget=Vec::new();let mut releases=Vec::new();let mut jobs=Vec::new();
         for (&key,&r) in &j.state.0{
             match owner(r.owner){
                 Owner::Stale=>{report.stale+=1;forget.push(key);continue;}
@@ -327,28 +386,47 @@ mod native {
                 Owner::Match=>{}
             }
             let id=key as usize;
-            // Targets are DWM visible frame coordinates, not raw GetWindowRect
-            // (which includes invisible resize margins on modern Windows).
-            let iconic=os::iconic(id);let visible=os::visible(id);let cloaked=os::cloaked(id);
-            if r.defer_geometry(iconic,visible,cloaked){
-                // Do not write a placement, unminimize, uncloak or forget.
-                // User can restore the window normally, then rerun recovery;
-                // closing it normally also allows stale identity retirement.
-                report.ambiguous+=1;
-                report.pending+=1;
-                if report.ambiguous_examples.len()<8{report.ambiguous_examples.push((key,r.owner.pid));}
-                continue;
+            if !r.has_geometry()&&!r.has_corner(){
+                releases.push(key);continue;
             }
-            let live=[r.tile,r.previous_tile].into_iter().flatten().find(|&rect|os::matches_frame(id,rect));
-            let geometry=r.owns_geometry(live,iconic,os::zoomed(id),visible,cloaked);
+            let evidence=observe(id,&r);
+            let plan=r.plan(evidence);
+            match plan{
+                RecoveryPlan::Unknown=>{report.pending+=1;continue;}
+                RecoveryPlan::Ambiguous=>{
+                    report.ambiguous+=1;
+                    report.pending+=1;
+                    if report.ambiguous_examples.len()<8{report.ambiguous_examples.push((key,r.owner.pid));}
+                    continue;
+                }
+                RecoveryPlan::Release=>{releases.push(key);continue;}
+                RecoveryPlan::Restore{..}=>{}
+            }
+            // Native queries are not an atomic snapshot. Require a second
+            // identical complete observation and revalidate the claim before
+            // issuing a write; a racing user/app always causes pending instead.
+            if owner(r.owner)!=Owner::Match||observe(id,&r)!=evidence||owner(r.owner)!=Owner::Match{
+                report.pending+=1;continue;
+            }
+            let RecoveryPlan::Restore{geometry,corner}=plan else{report.pending+=1;continue;};
             let target=geometry.then(||os::restoration(id,&placement(r.original),false));
-            let corner=r.owns_corner(os::get_attr(id,os::CORNER)).then(||r.corner.unwrap().0);
-            if target.is_none()&&corner.is_none(){report.released+=1;forget.push(key);continue;}
-            if owner(r.owner)!=Owner::Match{report.pending+=1;continue;}
-            // Asynchronous Win32 sends may complete after this process exits.
-            // Keep records until observed; no retries that fight later user moves.
-            if let Some(value)=corner{os::set_attr(id,os::CORNER,value);}
-            if let Some(p)=&target{os::restore(id,p);}
+            if let Some(value)=corner{
+                if !os::set_attr(id,os::CORNER,value){report.pending+=1;continue;}
+                if geometry{
+                    // Corner mutation is separate from asynchronous placement.
+                    // A change in placement/visibility during it must not be
+                    // overwritten. Recheck all evidence except the corner value
+                    // we just changed, plus the same process/window identity.
+                    let mut expected=evidence;expected.corner=Some(value);
+                    if owner(r.owner)!=Owner::Match||observe(id,&r)!=expected||owner(r.owner)!=Owner::Match{
+                        report.pending+=1;continue;
+                    }
+                }
+            }
+            if let Some(p)=&target{
+                if !os::restore(id,p){report.pending+=1;continue;}
+            }
+            // Acknowledgment, not a successful Win32 request, retires a record.
             jobs.push(Job{key,placement:target,corner});
         }
         for _ in 0..3{
@@ -361,14 +439,35 @@ mod native {
                     Owner::Unknown=>true,
                     Owner::Match=>{
                         let id=job.key as usize;
-                        let ok=job.placement.as_ref().is_none_or(|p|os::restored(id,p))
-                            &&job.corner.is_none_or(|c|os::get_attr(id,os::CORNER)==Some(c));
+                        let evidence=observe(id,&r);
+                        let ok=acknowledged(evidence,job.placement.map(portable),job.corner)
+                            && owner(r.owner)==Owner::Match;
                         if ok{report.restored+=1;forget.push(job.key);}!ok
                     }
                 }
             });
         }
         report.pending+=jobs.len();
+        // Re-observe known release candidates at retirement time. Unknown,
+        // changed, or now-owned evidence must remain pending, never silently
+        // discard the only durable record.
+        for key in releases{
+            let r=j.state.0[&key];
+            match owner(r.owner){
+                Owner::Stale=>{report.stale+=1;forget.push(key);}
+                Owner::Unknown=>report.pending+=1,
+                Owner::Match=>{
+                    let id=key as usize;
+                    let known_release=if !r.has_geometry()&&!r.has_corner(){true}else{
+                        let evidence=observe(id,&r);
+                        r.plan(evidence)==RecoveryPlan::Release&&observe(id,&r)==evidence
+                    };
+                    if known_release&&owner(r.owner)==Owner::Match{
+                        report.released+=1;forget.push(key);
+                    }else{report.pending+=1;}
+                }
+            }
+        }
         // One atomic transaction for all confirmed/stale/released records.
         if !forget.is_empty(){
             let mut next=j.state.clone();let mut owners=Vec::new();
@@ -403,31 +502,85 @@ mod tests{
         assert!(decode(&b).is_err());
         b[8..12].copy_from_slice(&((MAX_RECORDS+1) as u32).to_le_bytes());assert!(decode(&b).is_err());
     }
+    fn normal(r:&Record)->LiveEvidence{
+        LiveEvidence{placement:Some(r.original),frame:r.tile,iconic:false,zoomed:false,
+            visible:true,cloaked:Some(false),corner:r.corner.map(|(_,target)|target)}
+    }
+    #[test]fn unknown_required_observations_never_release_or_write(){
+        let r=record();let good=normal(&r);
+        for unknown in [
+            LiveEvidence{placement:None,..good},
+            LiveEvidence{frame:None,..good},
+            LiveEvidence{frame:Some(Rect::new(0,0,0,1)),..good},
+            LiveEvidence{cloaked:None,..good},
+            LiveEvidence{corner:None,..good},
+            LiveEvidence{corner:Some(4),..good},
+            LiveEvidence{placement:Some(Placement{show:2,..r.original}),..good},
+            LiveEvidence{placement:Some(Placement{right:r.original.left,..r.original}),..good},
+        ]{assert_eq!(r.plan(unknown),RecoveryPlan::Unknown);}
+        let moved=LiveEvidence{frame:Some(Rect::new(30,40,50,60)),corner:None,..good};
+        assert_eq!(r.plan(moved),RecoveryPlan::Unknown);
+        let corner_released=LiveEvidence{frame:None,corner:Some(2),..good};
+        assert_eq!(r.plan(corner_released),RecoveryPlan::Unknown);
+    }
     #[test]fn retain_ambiguous_minimize_or_hidden_geometry(){
-        let mut r=record();
-        // User minimize after a normal tile also needs conservative handling.
-        assert!(!r.parked && r.defer_geometry(true,true,false));
-        // A parked/hidden window might later be shown by the user.
-        r.parked=true;
-        assert!(r.defer_geometry(false,false,false));
-        assert!(r.defer_geometry(false,true,true));
-        assert!(r.defer_geometry(true,true,false));
-        assert!(!r.defer_geometry(false,true,false));
-        // Mere admission with no geometry mutation must not lock startup.
-        r.parked=false;r.tile=None;r.previous_tile=None;
-        assert!(!r.defer_geometry(true,false,true));
+        let mut r=record();let good=normal(&r);
+        for state in [
+            LiveEvidence{iconic:true,frame:None,..good},
+            LiveEvidence{visible:false,..good},
+            LiveEvidence{cloaked:Some(true),..good},
+        ]{
+            assert_eq!(r.plan(state),RecoveryPlan::Ambiguous);
+            r.parked=true;
+            assert_eq!(r.plan(state),RecoveryPlan::Ambiguous);
+            r.parked=false;
+        }
     }
-    #[test]fn do_not_reposition_unowned_state(){
-        let mut r=record();let rect=r.tile;
-        assert!(r.owns_geometry(rect,false,false,true,false));
-        assert!(r.owns_geometry(r.previous_tile,false,false,true,false));
-        assert!(!r.owns_geometry(Some(Rect::new(0,0,50,50)),false,false,true,false));
-        assert!(!r.owns_geometry(rect,true,false,true,false));
-        assert!(!r.owns_geometry(rect,false,true,true,false));
-        assert!(!r.owns_geometry(rect,false,false,false,false));
-        assert!(!r.owns_geometry(rect,false,false,true,true));
-        r.parked=true;assert!(!r.owns_geometry(None,true,false,true,false));assert!(!r.owns_geometry(None,true,false,false,false));
-        assert!(r.defer_geometry(true,true,false));assert!(r.defer_geometry(false,false,false));assert!(r.defer_geometry(false,true,true));
-        assert!(r.owns_corner(Some(1)));assert!(!r.owns_corner(Some(2)));
+    #[test]fn exact_visible_frame_owns_geometry_with_physical_pixel_rounding(){
+        let r=record();let good=normal(&r);
+        let both=RecoveryPlan::Restore{geometry:true,corner:Some(0)};
+        assert_eq!(r.plan(good),both);
+        assert_eq!(r.plan(LiveEvidence{frame:r.previous_tile,..good}),both);
+        let mut tiled=r.tile.unwrap();tiled.x+=1;
+        assert_eq!(r.plan(LiveEvidence{frame:Some(tiled),..good}),both);
+        tiled.x+=1;
+        assert_eq!(r.plan(LiveEvidence{frame:Some(tiled),..good}),RecoveryPlan::Restore{geometry:false,corner:Some(0)});
     }
+    #[test]fn preserve_proven_user_changes_independently(){
+        let r=record();let good=normal(&r);let moved=Some(Rect::new(30,40,500,700));
+        assert_eq!(r.plan(LiveEvidence{frame:moved,..good}),RecoveryPlan::Restore{geometry:false,corner:Some(0)});
+        assert_eq!(r.plan(LiveEvidence{corner:Some(2),..good}),RecoveryPlan::Restore{geometry:true,corner:None});
+        assert_eq!(r.plan(LiveEvidence{frame:moved,corner:Some(2),..good}),RecoveryPlan::Release);
+        let max=LiveEvidence{placement:Some(Placement{show:3,..r.original}),zoomed:true,..good};
+        assert_eq!(r.plan(max),RecoveryPlan::Restore{geometry:false,corner:Some(0)});
+        assert_eq!(r.plan(LiveEvidence{placement:None,..max}),RecoveryPlan::Unknown);
+    }
+    #[test]fn claim_without_mutation_and_single_kind_require_only_relevant_evidence(){
+        let mut r=record();r.tile=None;r.previous_tile=None;r.parked=false;
+        let good=normal(&r);
+        assert_eq!(r.plan(good),RecoveryPlan::Restore{geometry:false,corner:Some(0)});
+        assert_eq!(r.plan(LiveEvidence{corner:None,..good}),RecoveryPlan::Unknown);
+        r.corner=Some((1,1));
+        assert_eq!(r.plan(LiveEvidence{cloaked:None,placement:None,visible:false,corner:None,..good}),RecoveryPlan::Release);
+        r.tile=Some(Rect::new(0,0,100,100));r.corner=None;
+        assert_eq!(r.plan(normal(&r)),RecoveryPlan::Restore{geometry:true,corner:None});
+    }
+    #[test]fn restore_ack_requires_exact_completed_normal_placement_and_known_attributes(){
+        let r=record();let good=LiveEvidence{corner:Some(0),..normal(&r)};
+        assert!(acknowledged(good,Some(r.original),Some(0)));
+        for unknown in [
+            LiveEvidence{placement:None,..good},
+            LiveEvidence{frame:None,..good},
+            LiveEvidence{cloaked:None,..good},
+            LiveEvidence{corner:None,..good},
+            LiveEvidence{corner:Some(1),..good},
+            LiveEvidence{visible:false,..good},
+            LiveEvidence{iconic:true,..good},
+            LiveEvidence{cloaked:Some(true),..good},
+            LiveEvidence{placement:Some(Placement{left:r.original.left+1,..r.original}),..good},
+        ]{assert!(!acknowledged(unknown,Some(r.original),Some(0)));}
+        // A corner-only operation can be acknowledged without frame geometry.
+        assert!(acknowledged(LiveEvidence{frame:None,..good},None,Some(0)));
+    }
+
 }

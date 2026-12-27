@@ -1012,4 +1012,5 @@ pub use settings_editor::{
     DesktopSettings, SettingsEditor, ThemePresetChoice,
     HotkeyEdit, HotkeyEditor, HotkeyPreview, HotkeyRow,
     LayoutWidthEditor, LayoutWidthOption, LayoutWidthPreview, LayoutWidthSelection,
+    PanelWidgetEditor, PanelWidgetPreview, PanelWidgetSelection,
 };
