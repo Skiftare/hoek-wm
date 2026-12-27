@@ -102,9 +102,11 @@ baseline, not a 0.5.0 result. The 0.5.0 source commit `1740467aa6dc6dd7877d73c8f
 pure page/publisher tests, and source compile checking. The 0.5.1 source
 commit `db5c5ae96a4e5c77dff171233aecaa06c6d5beab` passed 388 Linux/417
 Windows tests, including the TOML widget preferences and their consumer.
-Record the exact
-0.5.2 commit and CI results
-separately from prior prototype test counts. Native panel rendering and widget interaction must be tested
+The exact 0.5.2 source commit `9c3cadb64b1e60e0bf017339591ea5b24b0cf603`
+passed 397 Linux and 429 Windows tests (CI 52167036682), including the typed
+widget modal and eight recovery codec/evidence tests; release-profile source
+compile checking passed. This is source evidence only: actual widget GUI,
+native restoration, servicing and Defender review are not run or cleared. Native panel rendering and widget interaction must be tested
 on ordinary-user disposable Windows 10 and Windows 11 desktops with real
 multi-monitor/DPI/hotplug and restoration cases. Actual maintenance
 coordinator/rollback, artifact provenance and Defender review remain

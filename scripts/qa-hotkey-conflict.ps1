@@ -40,6 +40,7 @@ namespace HoekHotkeyQa {
             const uint modifiers=0x4000|0x8|0x2|0x4; // NOREPEAT, Win, Ctrl, Shift
             const uint vk=0x7A; // F11; F12 is debugger-reserved, not used
             bool held=false;
+            bool registered=false;
             int error=0;
             IntPtr owned=IntPtr.Zero;
             Application.EnableVisualStyles();
@@ -57,6 +58,7 @@ namespace HoekHotkeyQa {
                     owned=form.Handle;
                     held=Native.RegisterHotKey(owned,id,modifiers,vk);
                     if(!held){error=Marshal.GetLastWin32Error();if(error==0)error=-1;form.Close();return;}
+                    registered=true;
                     Console.WriteLine("Synthetic fixture reservation active.");
                 };
                 form.FormClosing+=delegate {
@@ -74,7 +76,7 @@ namespace HoekHotkeyQa {
                     Native.UnregisterHotKey(owned,id);
                 }
             }
-            return error;
+            return !registered&&error==0 ? -1 : error;
         }
     }
 }

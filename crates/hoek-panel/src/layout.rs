@@ -141,6 +141,20 @@ pub fn matches_focused_pid(published:usize, observed:u32)->bool {
 pub fn until_minute(sec: u16, ms: u16) -> u32 {
     (60_000_u32.saturating_sub(u32::from(sec) * 1000 + u32::from(ms))).max(10)
 }
+/// Verify the primary AppBar's *actual* live HWND and reserved work-area
+/// evidence before trusting a cached placement or publishing Ready.
+/// All coordinates are signed physical pixels; a successful API result
+/// alone does not establish that the real rectangle or work area matches.
+pub fn reservation_verified(
+    monitor:(i32,i32,i32,i32), work:(i32,i32,i32,i32),
+    expected:(i32,i32,i32,i32), actual:(i32,i32,i32,i32),
+    bottom:bool, same_monitor:bool, expected_dpi:u32, actual_dpi:u32,
+)->bool{
+    same_monitor&&expected_dpi!=0&&expected_dpi==actual_dpi&&expected==actual
+        &&inside_monitor(expected,monitor)&&inside_monitor(work,monitor)
+        &&(if bottom{work.3<=expected.1}else{work.1>=expected.3})
+}
+
 /// Validate both the queried and committed rectangle against the actual monitor.
 pub fn inside_monitor(rect: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32)) -> bool {
     let (left, top, right, bottom) = rect;
@@ -274,6 +288,32 @@ mod tests {
         assert_eq!(action_at(w,h,menu(w,h).left+1.,h/2.),Hot::Apps);
         let stop=deactivate_button(w,h).unwrap().0;
         assert_eq!(action_at(w,h,stop.left+1.,h/2.),Hot::Deactivate);
+    }
+
+    #[test]
+    fn primary_readiness_requires_actual_geometry_and_workarea_not_cached_query(){
+        let m=(0,0,1920,1080);
+        let b=(0,1020,1920,1058); // shell may retain taskbar space below
+        let w=(0,0,1920,1020);
+        assert!(reservation_verified(m,w,b,b,true,true,96,96));
+        assert!(!reservation_verified(m,m,b,b,true,true,96,96)); // no actual reserve
+        assert!(!reservation_verified(m,w,b,(0,1000,1920,1038),true,true,96,96)); // moved HWND
+        assert!(!reservation_verified(m,w,b,b,true,false,96,96)); // old output
+        assert!(!reservation_verified(m,w,b,b,true,true,96,144)); // DPI handoff
+        assert!(!reservation_verified(m,w,b,b,true,true,0,0));
+        assert!(!reservation_verified(m,(0,0,1920,1021),b,b,true,true,96,96));
+        let top=(0,40,1920,80);
+        assert!(reservation_verified(m,(0,80,1920,1080),top,top,false,true,144,144));
+        assert!(!reservation_verified(m,(0,79,1920,1080),top,top,false,true,144,144));
+    }
+    #[test]
+    fn primary_signed_rectangle_and_invalid_shell_workarea_rejected(){
+        let m=(-1920,-200,0,880);
+        let b=(-1920,840,0,880);
+        let w=(-1920,-200,0,840);
+        assert!(reservation_verified(m,w,b,b,true,true,120,120));
+        assert!(!reservation_verified(m,(-1921,-200,0,840),b,b,true,true,120,120));
+        assert!(!reservation_verified(m,w,(-1920,840,1,880),(-1920,840,1,880),true,true,120,120));
     }
 
 }

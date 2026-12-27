@@ -396,7 +396,11 @@ pub fn run() -> Result<(), String> {
             hwnd,
             cfg,
             path,
+            registered:false,
+            last_query:None,
             last_rect: None,
+            last_monitor:None,
+            last_dpi:None,
             fullscreen: false,
             hot: layout::Hot::None,
             pressed: layout::Hot::None,
@@ -583,17 +587,74 @@ fn recover_taskbar_if_orphan() -> Result<(), String> {
             target.display(), e
         ))
 }
+fn tuple_rect(r:RECT)->(i32,i32,i32,i32){(r.left,r.top,r.right,r.bottom)}
+unsafe fn primary_monitor_info()->Result<(u64,MONITORINFO),String>{
+    let monitor=MonitorFromPoint(POINT{x:0,y:0},MONITOR_DEFAULTTOPRIMARY);
+    let mut info:MONITORINFO=zeroed();
+    info.cbSize=size_of::<MONITORINFO>() as u32;
+    if monitor.is_null()||GetMonitorInfoW(monitor,&mut info)==0
+        ||info.dwFlags&MONITORINFOF_PRIMARY==0 {
+        return Err("The current primary display could not be verified.".into());
+    }
+    let bounds=tuple_rect(info.rcMonitor);
+    if !layout::inside_monitor(tuple_rect(info.rcWork),bounds){
+        return Err("Windows returned an invalid primary display work area.".into());
+    }
+    Ok((monitor as usize as u64,info))
+}
+
+// TrackPopupMenu runs its own modal loop, temporarily bypassing the
+// primary MsgWaitForMultipleObjectsEx. As in the multi-panel host, cancel
+// only our own menu if the verified controller process exits.
+#[link(name="kernel32")]
+extern "system" {
+    #[link_name="UnregisterWaitEx"]
+    fn unregister_primary_menu_wait(wait:HANDLE,completion:HANDLE)->i32;
+}
+unsafe fn owned_primary_menu(hwnd:HWND)->bool{
+    if hwnd.is_null()||IsWindow(hwnd)==0||hwnd_pid(hwnd)!=std::process::id(){return false;}
+    let mut name=[0u16;64];
+    let len=GetClassNameW(hwnd,name.as_mut_ptr(),name.len() as i32);
+    len>0&&String::from_utf16_lossy(&name[..len as usize])==CLASS
+}
+unsafe extern "system" fn cancel_primary_menu(context:*mut winapi::ctypes::c_void,_timed_out:u8){
+    let hwnd=context as HWND;
+    if owned_primary_menu(hwnd){PostMessageW(hwnd,WM_CANCELMODE,0,0);}
+}
+struct PrimaryMenuWait(HANDLE);
+impl Drop for PrimaryMenuWait{
+    fn drop(&mut self){
+        unsafe{unregister_primary_menu_wait(self.0,winapi::um::handleapi::INVALID_HANDLE_VALUE);}
+    }
+}
+unsafe fn primary_menu_wait(peer:&Peer,hwnd:HWND)->Option<PrimaryMenuWait>{
+    if !owned_primary_menu(hwnd)||WaitForSingleObject(peer.process,0)==WAIT_OBJECT_0{return None;}
+    let mut wait:HANDLE=null_mut();
+    let result=winapi::um::winbase::RegisterWaitForSingleObject(&mut wait,peer.process,
+        Some(cancel_primary_menu),hwnd as *mut winapi::ctypes::c_void,INFINITE,winapi::um::winnt::WT_EXECUTEONLYONCE);
+    if result!=0&&!wait.is_null(){Some(PrimaryMenuWait(wait))}else{None}
+}
+
 struct Panel {
     hwnd: HWND,
     cfg: Config,
     path: Option<PathBuf>,
+    registered:bool,
+    last_query:Option<(i32,i32,i32,i32)>,
     last_rect: Option<(i32, i32, i32, i32)>,
+    last_monitor:Option<u64>,
+    last_dpi:Option<u32>,
     fullscreen: bool,
     hot: layout::Hot,
     pressed: layout::Hot,
     tracking: bool,
     controller:Option<Peer>,
     hidden_for_arrange:bool,
+}
+impl Drop for Panel{
+    fn drop(&mut self){
+        unsafe{if IsWindow(self.hwnd)!=0{self.unregister();}}
+    }
 }
 impl Panel {
     unsafe fn action_at(&self, param: isize) -> layout::Hot {
@@ -602,14 +663,23 @@ impl Panel {
         let y = ((param as u32 >> 16) as u16 as i16) as f32 * 96. / d as f32;
         layout::action_at(w as f32 * 96. / d as f32, h as f32 * 96. / d as f32, x, y)
     }
+    unsafe fn unregister(&mut self){
+        clear_readiness(self.hwnd);
+        if self.registered{SHAppBarMessage(ABM_REMOVE,&mut bar(self.hwnd));}
+        self.registered=false;
+        self.last_query=None;self.last_rect=None;self.last_monitor=None;self.last_dpi=None;
+    }
     unsafe fn register(&mut self) -> Result<(), String> {
-        self.last_rect = None;
-        let mut b = bar(self.hwnd);
-        b.uCallbackMessage = APPBAR;
-        if SHAppBarMessage(ABM_NEW, &mut b) == 0 {
+        // Explorer restart/reanchor may invalidate a previous registration.
+        // Remove only our AppBar and reset cached evidence before retrying,
+        // never leave a duplicate reservation. Same bounded retry as the
+        // multi-host, no timer or repeated attempts.
+        self.unregister();
+        let mut b=bar(self.hwnd);b.uCallbackMessage=APPBAR;
+        if SHAppBarMessage(ABM_NEW,&mut b)==0&&SHAppBarMessage(ABM_NEW,&mut b)==0{
             return Err("Explorer rejected AppBar registration. No work area was reserved.".into());
         }
-        Ok(())
+        self.registered=true;Ok(())
     }
     unsafe fn dimensions(&self) -> (u32, u32, u32) {
         let mut rc: RECT = zeroed();
@@ -628,67 +698,86 @@ impl Panel {
             n
         }
     }
+    unsafe fn primary_reservation_verified(&self)->Result<bool,String>{
+        let (Some(expected),Some(expected_output),Some(expected_dpi))=
+            (self.last_rect,self.last_monitor,self.last_dpi) else{return Ok(false);};
+        if !self.registered||!owned_primary_menu(self.hwnd){return Ok(false);}
+        let (current_output,info)=primary_monitor_info()?;
+        let mut actual:RECT=zeroed();
+        if GetWindowRect(self.hwnd,&mut actual)==0{return Ok(false);}
+        let dpi=GetDpiForWindow(self.hwnd);
+        let same_monitor=expected_output==current_output&&monitor_native::monitor_of(self.hwnd)==current_output;
+        Ok(layout::reservation_verified(tuple_rect(info.rcMonitor),tuple_rect(info.rcWork),
+            expected,tuple_rect(actual),self.cfg.panel.edge==Edge::Bottom,same_monitor,expected_dpi,dpi))
+    }
     unsafe fn position(&mut self) -> Result<(), String> {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return Err(last());
+        if !self.registered||!owned_primary_menu(self.hwnd){
+            return Err("Primary Hoek AppBar is not registered.".into());
         }
-        let mut b = bar(self.hwnd);
-        b.rc = info.rcMonitor;
-        let height = ((u32::from(self.cfg.panel.height_px) * self.dpi() + 48) / 96).max(1) as i32;
-        let bottom = matches!(self.cfg.panel.edge, Edge::Bottom);
-        b.uEdge = if bottom { ABE_BOTTOM } else { ABE_TOP };
-        if bottom {
-            b.rc.top = b.rc.bottom - height;
-        } else {
-            b.rc.bottom = b.rc.top + height;
+        let (output,mut info)=primary_monitor_info()?;
+        let mut show_after_move=false;
+        if monitor_native::monitor_of(self.hwnd)!=output{
+            // The primary display may change during docking/hotplug. The
+            // old HWND's DPI is not evidence of the intended display DPI.
+            // Reanchor only our own hidden small HWND before requesting an
+            // edge, discard readiness and the previous reservation.
+            show_after_move=IsWindowVisible(self.hwnd)!=0&&!self.hidden_for_arrange;
+            ShowWindow(self.hwnd,SW_HIDE);
+            self.unregister();
+            if SetWindowPos(self.hwnd,null_mut(),info.rcMonitor.left,info.rcMonitor.top,1,1,
+                SWP_NOZORDER|SWP_NOACTIVATE)==0{
+                return Err(last());
+            }
+            if monitor_native::monitor_of(self.hwnd)!=output{
+                return Err("Primary Hoek panel did not reach the intended display.".into());
+            }
+            self.register()?;
+            let (after,fresh)=primary_monitor_info()?;
+            if after!=output{return Err("Primary display changed during AppBar reanchor.".into());}
+            info=fresh;
         }
-        if SHAppBarMessage(ABM_QUERYPOS, &mut b) == 0 {
-            return Err("Explorer rejected panel bounds.".into());
+        let dpi=GetDpiForWindow(self.hwnd);
+        if !(48..=768).contains(&dpi)||monitor_native::monitor_of(self.hwnd)!=output{
+            return Err("Could not verify the primary panel display/DPI.".into());
         }
-        // Explorer is allowed to change every edge. Reapply only our thickness.
-        if bottom {
-            b.rc.top = b.rc.bottom - height;
-        } else {
-            b.rc.bottom = b.rc.top + height;
-        }
-        let r = b.rc;
-        let proposed = (r.left, r.top, r.right, r.bottom);
-        let m = info.rcMonitor;
-        let monitor_bounds = (m.left, m.top, m.right, m.bottom);
-        if !layout::inside_monitor(proposed, monitor_bounds) {
+        let mut b=bar(self.hwnd);b.rc=info.rcMonitor;
+        let height=((u32::from(self.cfg.panel.height_px)*dpi+48)/96).max(1) as i32;
+        let bottom=self.cfg.panel.edge==Edge::Bottom;
+        b.uEdge=if bottom{ABE_BOTTOM}else{ABE_TOP};
+        if bottom{b.rc.top=b.rc.bottom.checked_sub(height).ok_or("Panel height overflow.")?;}
+        else{b.rc.bottom=b.rc.top.checked_add(height).ok_or("Panel height overflow.")?;}
+        if SHAppBarMessage(ABM_QUERYPOS,&mut b)==0{return Err("Explorer rejected panel bounds.".into());}
+        // Explorer can adjust every edge; reapply only our thickness.
+        if bottom{b.rc.top=b.rc.bottom.checked_sub(height).ok_or("Panel height overflow.")?;}
+        else{b.rc.bottom=b.rc.top.checked_add(height).ok_or("Panel height overflow.")?;}
+        let proposed=tuple_rect(b.rc);
+        let monitor_bounds=tuple_rect(info.rcMonitor);
+        if !layout::inside_monitor(proposed,monitor_bounds){
             return Err("No room is available for the panel on the chosen monitor.".into());
         }
-        if self.last_rect == Some(proposed) {
+        // Query equality alone is insufficient: actual HWND, DPI, output
+        // and fresh rcWork must agree with the committed reservation.
+        if self.last_query==Some(proposed)&&self.primary_reservation_verified()?{
             return Ok(());
         }
-        if SHAppBarMessage(ABM_SETPOS, &mut b) == 0 {
-            return Err("Explorer rejected panel reservation.".into());
-        }
-        let r = b.rc;
-        let committed = (r.left, r.top, r.right, r.bottom);
-        if !layout::inside_monitor(committed, monitor_bounds) {
+        clear_readiness(self.hwnd);
+        if SHAppBarMessage(ABM_SETPOS,&mut b)==0{return Err("Explorer rejected panel reservation.".into());}
+        let r=b.rc;let committed=tuple_rect(r);
+        if !layout::inside_monitor(committed,monitor_bounds){
             return Err("Explorer returned invalid panel bounds.".into());
         }
-        self.last_rect = Some(committed);
-        if SetWindowPos(
-            self.hwnd,
-            if self.fullscreen {
-                HWND_BOTTOM
-            } else {
-                HWND_TOPMOST
-            },
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            SWP_NOACTIVATE,
-        ) == 0
-        {
-            return Err(last());
+        let width=r.right.checked_sub(r.left).ok_or("Panel width overflow.")?;
+        let height=r.bottom.checked_sub(r.top).ok_or("Panel height overflow.")?;
+        if SetWindowPos(self.hwnd,if self.fullscreen{HWND_BOTTOM}else{HWND_TOPMOST},
+            r.left,r.top,width,height,SWP_NOACTIVATE)==0{return Err(last());}
+        let mut actual:RECT=zeroed();
+        if GetWindowRect(self.hwnd,&mut actual)==0||tuple_rect(actual)!=committed
+            ||monitor_native::monitor_of(self.hwnd)!=output||GetDpiForWindow(self.hwnd)!=dpi{
+            return Err("Primary Hoek panel did not land on the verified display rectangle.".into());
         }
+        self.last_query=Some(proposed);self.last_rect=Some(committed);
+        self.last_monitor=Some(output);self.last_dpi=Some(dpi);
+        if show_after_move{ShowWindow(self.hwnd,SW_SHOWNOACTIVATE);}
         Ok(())
     }
     unsafe fn clock_timer(&self) -> Result<(), String> {
@@ -704,7 +793,21 @@ impl Panel {
         if IsWindowVisible(self.hwnd)==0 {return Err("Hoek panel is not visible.".into());}
         let (w,h,_)=self.dimensions();
         if w==0 || h==0 {return Err("Hoek panel has no drawable area.".into());}
+        // Shell may settle the work area on visibility; allow one bounded
+        // delay, like the multi-host. Never claim Ready when the HWND or
+        // actual reservation is absent or displaced.
+        if !self.primary_reservation_verified()?{
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            if !self.primary_reservation_verified()?{
+                clear_readiness(self.hwnd);
+                return Err("Windows did not verify the primary Hoek AppBar reservation; releasing panel.".into());
+            }
+        }
         self.paint(renderer)?;
+        if !self.primary_reservation_verified()?{
+            clear_readiness(self.hwnd);
+            return Err("Primary Hoek AppBar changed during its first paint; releasing panel.".into());
+        }
         // Publish the edge before Ready; a taskbar replacement must never
         // accept a ready top-edge panel.
         if self.cfg.panel.edge == Edge::Bottom {
@@ -814,6 +917,13 @@ impl Panel {
         )
     }
     unsafe fn context_menu(&self) {
+        // Modal menus must not prevent daemon-death recovery. If we cannot
+        // arm the verified process-handle wait, skip the popup rather than
+        // entering a modal dialog; Apps/Deactivate remain available.
+        let _menu_wait=if let Some(peer)=self.controller.as_ref(){
+            let Some(wait)=primary_menu_wait(peer,self.hwnd) else{return;};
+            Some(wait)
+        }else{None};
         // Avoid leaving a replacement session without its custom panel.
         let allow_exit = self.controller.is_none() || !self.cfg.desktop.replace_taskbar;
         let menu = match make_context_menu(allow_exit, false) {
@@ -831,6 +941,13 @@ impl Panel {
         SetForegroundWindow(self.hwnd);
         if GetForegroundWindow() != self.hwnd {
             DestroyMenu(menu);
+            return;
+        }
+        if self.controller.as_ref().is_some_and(|p|WaitForSingleObject(p.process,0)==WAIT_OBJECT_0){
+            DestroyMenu(menu);
+            if GetForegroundWindow()==self.hwnd&&previous!=self.hwnd&&IsWindow(previous)!=0{
+                SetForegroundWindow(previous);
+            }
             return;
         }
         let selected = TrackPopupMenu(

@@ -460,19 +460,21 @@ unsafe fn acquire_instance(class: &[u16]) -> Result<Option<Instance>, String> {
     let guard = Instance(mutex);
     if err == ERROR_ALREADY_EXISTS {
         drop(guard);
-        // Startup can race the first window creation. Wait briefly for a fully
-        // visible instance; do not accidentally show an unfinished window.
+        // Startup can race first window creation. Focus only the matching
+        // executable of this installation, not a class-name lookalike or
+        // another Hoek install. The shared mutex still excludes duplicates.
+        let exe=std::env::current_exe().map_err(|e|format!("Cannot verify launcher executable: {e}"))?;
         for _ in 0..50 {
-            let existing = FindWindowW(class.as_ptr(), null());
-            if !existing.is_null() && IsWindowVisible(existing) != 0 {
-                ShowWindowAsync(existing, SW_SHOWNORMAL);
-                SetForegroundWindow(existing);
-                return Ok(None);
+            if let Ok(Some(existing))=crate::hub::verified_instance(&exe,class){
+                if IsWindowVisible(existing)!=0 {
+                    ShowWindowAsync(existing,SW_SHOWNORMAL);
+                    SetForegroundWindow(existing);
+                    return Ok(None);
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // A first instance may be starting slowly. Never run two launchers.
-        return Ok(None);
+        return Err("A Hoek launcher is already starting or belongs to another installation. No second launcher was opened.".into());
     }
     Ok(Some(guard))
 }

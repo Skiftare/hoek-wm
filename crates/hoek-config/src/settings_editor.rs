@@ -1,8 +1,9 @@
 //! Explicit settings Apply API. No filesystem mutation on open. The editor
 //! keeps a byte-exact optimistic snapshot and edits only the chosen values;
 //! TOML syntax/trivia are retained by toml_edit rather than reserialization.
-//! External editors that ignore locks can still race a filesystem rename,
-//! so recheck the file immediately before atomic replacement.
+//! Hoek writers share an adjacent, persistent OS advisory lock, held through
+//! the final compare and atomic replacement. External editors that ignore
+//! the lock can still race the rename, so recheck immediately before it.
 use crate::{default_path, Config, ConfigError, Edge, KeyboardProfile, PanelScope, TaskbarMode, Wallpaper};
 use std::io::{self, Read, Write};
 use std::fs;
@@ -120,6 +121,118 @@ fn read_snapshot(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
         return Err(error("Settings editor supports config files up to 1 MiB; edit manually"));
     }
     Ok(Some(bytes))
+}
+
+/// One lock per canonical configuration directory, shared by every Hoek
+/// settings writer (including separate hub processes). It holds no user data.
+/// Never truncate or remove this file: deleting a lock inode can allow a
+/// second writer to lock a different inode while the first is still active.
+const WRITE_LOCK_NAME: &str = ".hoek-config-write.lock";
+
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() { return true; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 { return true; }
+    }
+    false
+}
+
+/// Refuse redirection/class changes in the configured parent chain before
+/// creating a lock or staging bytes. Explicitly redirected configurations
+/// can still be edited manually. This does not claim to defend an arbitrary
+/// noncooperating process racing filesystem operations.
+fn check_parent_chain(parent: &Path, allow_missing: bool) -> Result<(), ConfigError> {
+    for ancestor in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(ancestor) {
+            Ok(m) if m.is_dir() && !is_reparse(&m) => {}
+            Ok(_) => return Err(error("Settings editor cannot use a linked/reparse/non-directory config parent; edit manually")),
+            Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error("cannot inspect configuration parent", ancestor, e)),
+        }
+    }
+    Ok(())
+}
+
+fn checked_parent(path: &Path) -> Result<PathBuf, ConfigError> {
+    let parent = path.parent().ok_or_else(|| error("Configuration has no parent directory"))?;
+    if path.file_name().is_some_and(|n| n.to_string_lossy().trim_end_matches([' ', '.']).eq_ignore_ascii_case(WRITE_LOCK_NAME)) {
+        return Err(error("The Hoek settings lock filename is reserved; choose another config filename"));
+    }
+    check_parent_chain(parent, true)?;
+    fs::create_dir_all(parent).map_err(|e| io_error("cannot create configuration directory", parent, e))?;
+    check_parent_chain(parent, false)?;
+    fs::canonicalize(parent).map_err(|e| io_error("cannot resolve configuration parent", parent, e))
+}
+
+fn ensure_same_parent(path: &Path, expected: &Path) -> Result<(), ConfigError> {
+    let parent = path.parent().ok_or_else(|| error("Configuration has no parent directory"))?;
+    check_parent_chain(parent, false)?;
+    let found = fs::canonicalize(parent).map_err(|e| io_error("cannot resolve configuration parent", parent, e))?;
+    if found != expected {
+        return Err(error("Configuration parent changed during Apply; reopen settings"));
+    }
+    Ok(())
+}
+
+fn check_lock_metadata(metadata: &fs::Metadata) -> Result<(), ConfigError> {
+    if !metadata.is_file() || is_reparse(metadata) || metadata.len() != 0 {
+        return Err(error("Settings lock is not an ordinary zero-byte file; no configuration changes saved"));
+    }
+    Ok(())
+}
+
+fn lock_open_options() -> fs::OpenOptions {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Let other cooperative writers open the same sentinel and report
+        // WouldBlock, but deny delete/rename while any of these handles lives.
+        // OPEN_REPARSE_POINT opens a final reparse itself, never its target.
+        options.share_mode(0x1 | 0x2).custom_flags(0x00200000);
+    }
+    options
+}
+
+fn verify_lock_file(file: &fs::File, lock_path: &Path) -> Result<(), ConfigError> {
+    let opened = file.metadata().map_err(|e| io_error("cannot inspect settings lock handle", lock_path, e))?;
+    let named = fs::symlink_metadata(lock_path).map_err(|e| io_error("cannot inspect settings lock path", lock_path, e))?;
+    check_lock_metadata(&opened)?;
+    check_lock_metadata(&named)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != named.dev() || opened.ino() != named.ino() {
+            return Err(error("Settings lock identity changed; no configuration changes saved"));
+        }
+    }
+    // Windows handles deny delete/rename while open; the caller checks the
+    // canonical parent again before persist. No lock-file contents are read.
+    Ok(())
+}
+
+fn acquire_write_lock(parent: &Path) -> Result<fs::File, ConfigError> {
+    let lock_path = parent.join(WRITE_LOCK_NAME);
+    // Atomic create_new cannot follow an existing symlink to create a target.
+    // The existing-only branch never creates/truncates/writes any file.
+    let file = match lock_open_options().create_new(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&lock_path)
+                .map_err(|e| io_error("cannot inspect settings lock", &lock_path, e))?;
+            check_lock_metadata(&metadata)?;
+            lock_open_options().open(&lock_path)
+                .map_err(|e| io_error("cannot open settings lock", &lock_path, e))?
+        }
+        Err(e) => return Err(io_error("cannot create settings lock", &lock_path, e)),
+    };
+    verify_lock_file(&file, &lock_path)?;
+    file.try_lock().map_err(|e| error(format!("Another Hoek settings Apply is busy or its lock is unavailable: {e}; reopen settings before trying again")))?;
+    verify_lock_file(&file, &lock_path)?;
+    Ok(file)
 }
 
 fn snapshot_config(path: &Path, bytes: Option<&[u8]>) -> Result<Config, ConfigError> {
@@ -332,10 +445,15 @@ impl SettingsEditor {
             return Err(error("Edited configuration candidate is no longer valid"));
         }
         self.ensure_unchanged()?;
-        let parent = self.path.parent().ok_or_else(|| error("Configuration has no parent directory"))?;
-        fs::create_dir_all(parent).map_err(|e| io_error("cannot create configuration directory", parent, e))?;
-        let mut temp = tempfile::Builder::new().prefix(".hoek-config-").tempfile_in(parent)
-            .map_err(|e| io_error("cannot stage configuration", parent, e))?;
+        let parent = checked_parent(&self.path)?;
+        let write_lock = acquire_write_lock(&parent)?;
+        // The lock spans the second comparison, staging, final comparison and
+        // rename. Other Hoek processes cannot both commit from the same
+        // stale snapshot. A noncooperating manual editor is still best-effort.
+        ensure_same_parent(&self.path, &parent)?;
+        self.ensure_unchanged()?;
+        let mut temp = tempfile::Builder::new().prefix(".hoek-config-").tempfile_in(&parent)
+            .map_err(|e| io_error("cannot stage configuration", &parent, e))?;
         // Never overwrite a read-only config via a directory rename.
         if self.original.is_some() {
             let perms = fs::metadata(&self.path)
@@ -350,6 +468,8 @@ impl SettingsEditor {
             .map_err(|e| io_error("cannot write configuration", &self.path, e))?;
         // Final byte-exact compare after staging. Existing files are replaced
         // atomically; an absent file must never clobber a concurrent creator.
+        ensure_same_parent(&self.path, &parent)?;
+        verify_lock_file(&write_lock, &parent.join(WRITE_LOCK_NAME))?;
         self.ensure_unchanged()?;
         if self.original.is_some() {
             temp.persist(&self.path).map_err(|e| io_error("cannot replace configuration", &self.path, e.error))?;
@@ -358,6 +478,7 @@ impl SettingsEditor {
         }
         self.original = Some(bytes);
         self.config = updated;
+        drop(write_lock); // sentinel stays; the OS releases its lock
         Ok(())
     }
 }
@@ -397,6 +518,113 @@ mod tests {
         let p = dir.path().join("config.toml");
         fs::write(&p, text).unwrap();
         (dir,p)
+    }
+
+    #[test]
+    fn all_hoek_editors_share_lock_and_reject_lost_updates() {
+        let source = "# preserved\n[panel]\nwidgets=['workspaces','clock'] # widgets\n[layout]\ndefault_width_percent=57\n";
+        let (_d, p) = fixture(source);
+        let mut settings = SettingsEditor::open(Some(&p)).unwrap();
+        let mut hotkeys = HotkeyEditor::open(Some(&p)).unwrap();
+        let mut widths = LayoutWidthEditor::open(Some(&p)).unwrap();
+        let mut widgets = PanelWidgetEditor::open(Some(&p)).unwrap();
+        let mut changed = settings.settings();
+        changed.wallpaper = Wallpaper::Amber;
+        let key = HotkeyEdit::Set { action:"launcher".into(), chord:"Ctrl+Shift+Space".into() };
+        let width = LayoutWidthSelection::Preset("wide".into());
+        let widget = PanelWidgetSelection::Explicit(vec![]);
+        // Opening and previewing, including a no-op, do not create the lock.
+        let hp = hotkeys.preview(key.clone()).unwrap();
+        let wp = widths.preview(width.clone()).unwrap();
+        let vp = widgets.preview(widget.clone()).unwrap();
+        settings.apply(settings.settings()).unwrap();
+        assert!(!p.parent().unwrap().join(WRITE_LOCK_NAME).exists());
+        let parent = checked_parent(&p).unwrap();
+        let lock = acquire_write_lock(&parent).unwrap();
+        assert!(settings.apply(changed).unwrap_err().to_string().contains("lock"));
+        assert!(hotkeys.apply(hp).unwrap_err().to_string().contains("lock"));
+        assert!(widths.apply(wp).unwrap_err().to_string().contains("lock"));
+        assert!(widgets.apply(vp).unwrap_err().to_string().contains("lock"));
+        assert_eq!(fs::read_to_string(&p).unwrap(), source);
+        drop(lock);
+        // The first deliberate save succeeds after release. The other three
+        // editors have the old byte snapshot and must reopen, never overwrite.
+        settings.apply(changed).unwrap();
+        let first = fs::read_to_string(&p).unwrap();
+        let hp = hotkeys.preview(key.clone()).unwrap();
+        let wp = widths.preview(width.clone()).unwrap();
+        let vp = widgets.preview(widget.clone()).unwrap();
+        assert!(hotkeys.apply(hp).is_err());
+        assert!(widths.apply(wp).is_err());
+        assert!(widgets.apply(vp).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), first);
+        // Refreshed snapshots can then apply each change; no earlier preference lost.
+        let mut hotkeys = HotkeyEditor::open(Some(&p)).unwrap();
+        let hp = hotkeys.preview(key).unwrap();
+        hotkeys.apply(hp).unwrap();
+        let mut widths = LayoutWidthEditor::open(Some(&p)).unwrap();
+        let wp = widths.preview(width).unwrap();
+        widths.apply(wp).unwrap();
+        let mut widgets = PanelWidgetEditor::open(Some(&p)).unwrap();
+        let vp = widgets.preview(widget).unwrap();
+        widgets.apply(vp).unwrap();
+        let saved = fs::read_to_string(&p).unwrap();
+        let c = Config::from_toml(&saved).unwrap();
+        assert_eq!(c.desktop.wallpaper, Wallpaper::Amber);
+        assert_eq!(c.hotkeys.bindings["launcher"], "Ctrl+Shift+Space");
+        assert_eq!(c.layout.default_width_percent, 57);
+        assert_eq!(c.layout.default_width_preset.as_deref(), Some("wide"));
+        assert!(c.panel.widgets.is_empty());
+        assert!(saved.contains("# preserved"));
+        assert!(saved.contains("# widgets"));
+        assert_eq!(fs::metadata(parent.join(WRITE_LOCK_NAME)).unwrap().len(), 0);
+        // The persistent sentinel no longer holds a lock when Apply returns.
+        drop(acquire_write_lock(&parent).unwrap());
+    }
+
+    #[test]
+    fn malformed_config_and_foreign_nonempty_lock_are_never_overwritten() {
+        let (_d, p) = fixture("[panel]\nwidgets=[");
+        let parent = p.parent().unwrap();
+        assert!(SettingsEditor::open(Some(&p)).is_err());
+        assert!(PanelWidgetEditor::open(Some(&p)).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "[panel]\nwidgets=[");
+        assert!(!parent.join(WRITE_LOCK_NAME).exists());
+        fs::write(&p, "# valid\n").unwrap();
+        let foreign = parent.join(WRITE_LOCK_NAME);
+        fs::write(&foreign, "do not replace").unwrap();
+        let mut settings = SettingsEditor::open(Some(&p)).unwrap();
+        let mut changed = settings.settings();
+        changed.wallpaper = Wallpaper::Amber;
+        assert!(settings.apply(changed).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# valid\n");
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "do not replace");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_lock_or_config_parent_fail_closed_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let (_d, p) = fixture("# config\n");
+        let parent=p.parent().unwrap();
+        let other=tempfile::tempdir().unwrap();
+        let target=other.path().join("unrelated");
+        fs::write(&target, "").unwrap();
+        let lock=parent.join(WRITE_LOCK_NAME);
+        symlink(&target, &lock).unwrap();
+        let mut e=SettingsEditor::open(Some(&p)).unwrap();
+        let mut changed=e.settings();
+        changed.wallpaper=Wallpaper::Amber;
+        assert!(e.apply(changed).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# config\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "");
+        fs::remove_file(lock).unwrap();
+        let redirect=other.path().join("redirect");
+        symlink(parent,&redirect).unwrap();
+        let mut redirected=SettingsEditor::open(Some(&redirect.join("config.toml"))).unwrap();
+        assert!(redirected.apply(changed).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# config\n");
+        assert!(!parent.join(WRITE_LOCK_NAME).exists());
     }
 
     #[test]

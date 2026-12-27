@@ -143,15 +143,41 @@ impl Manager {
     }
 
     pub fn layout_status(&self)->String{self.layout_policies.diagnostic()}
+    // A native GUID transition may be observed in an action before the
+    // debounced membership reconcile. Invalidate CURRENT observations now
+    // (including a rapid return or lost backend); claims/layout order stay
+    // intact, no window operation is issued. A new membership pass must
+    // prove the window again before recovery/minimize/position/focus.
+    fn invalidate_desktop_observations(&mut self,before:Option<DesktopId>,after:Option<DesktopId>){
+        let before=before.map(|d|d.0);let after=after.map(|d|d.0);
+        if !desktop_policy::observation_boundary(before,after){return;}
+        self.focus=None;
+        self.last_fg=0;
+        for w in self.managed.values_mut(){
+            let change=desktop_policy::transition_observation(before,after,
+                desktop_policy::DesktopObservation{
+                    current:w.desktop_current,
+                    recover_minimize:w.recover_minimize,
+                    park_crossed_desktop:w.park_crossed_desktop,
+                    uncertain_geometry:w.uncertain_geometry,
+                },w.parked,w.delivery.pending());
+            w.desktop_current=change.next.current;
+            w.recover_minimize=change.next.recover_minimize;
+            w.park_crossed_desktop=change.next.park_crossed_desktop;
+            w.uncertain_geometry=change.next.uncertain_geometry;
+            // Keep issued/last-frame proof and durable ownership journal.
+            // A queued cross-process request cannot be cancelled; resetting
+            // the local delivery never certifies it completed.
+            if change.reset_delivery{w.delivery.reset();}
+        }
+    }
+
     fn apply_snapshot(&mut self,snapshot:DesktopSnapshot){
         self.snapshot_retry=None;
         let before=self.current;
         self.current=snapshot.ordered.contains(&snapshot.active).then_some(snapshot.active);
         self.ordered=snapshot.ordered;
-        if before!=self.current{
-            self.focus=None;
-            self.last_fg=0;
-        }
+        self.invalidate_desktop_observations(before,self.current);
         if let Some((target,deadline))=self.pending_switch{
             if self.current==Some(target) || (before.is_some() && self.current!=before)
                 || Instant::now()>=deadline {self.pending_switch=None;}
@@ -170,7 +196,9 @@ impl Manager {
                     self.snapshot_retry=Some(Instant::now()+Duration::from_secs(2));
                 }
                 if self.snapshot_retry.is_some_and(|deadline|Instant::now()>=deadline){self.snapshot_retry=None;}
-                self.current=None;self.ordered.clear();self.focus=None;
+                let before=self.current;
+                self.current=None;self.ordered.clear();
+                self.invalidate_desktop_observations(before,None);
                 if self.pending_switch.is_some_and(|(_,deadline)|Instant::now()>=deadline){self.pending_switch=None;}
             }
         }

@@ -3,14 +3,12 @@
 //! bounded snapshot, permission checks, TOML leaf editing and Config parser.
 //! No global keyboard capture, registration, hooks, live session changes or
 //! automatic Apply. A preview is tied to one unchanged file snapshot.
-use super::{error, formatted, io_error, set_value, SettingsEditor, MAX_CONFIG_BYTES};
+use super::{error, formatted, set_value, SettingsEditor, MAX_CONFIG_BYTES};
 use crate::{
     default_bindings, logical_defaults, parse_chord, parse_modifiers,
     Binding, Config, ConfigError, KeyboardProfile, MOD_HOEK,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, TableLike};
 
@@ -219,34 +217,9 @@ impl HotkeyEditor {
         self.inner.ensure_unchanged()?;
         if !preview.changed { return Ok(()); }
 
-        // Candidate bytes are private, but revalidate before any write.
-        let text=std::str::from_utf8(&preview.candidate)
-            .map_err(|_|error("Invalid candidate encoding"))?;
-        if Config::from_toml(text)?!=preview.config{
-            return Err(error("Hotkey preview is no longer valid"));
-        }
-        let path=&self.inner.path;
-        let parent=path.parent().ok_or_else(||error("Configuration has no parent directory"))?;
-        fs::create_dir_all(parent).map_err(|e|io_error("cannot create configuration directory",parent,e))?;
-        let mut temp=tempfile::Builder::new().prefix(".hoek-config-").tempfile_in(parent)
-            .map_err(|e|io_error("cannot stage configuration",parent,e))?;
-        if self.inner.original.is_some(){
-            let perms=fs::metadata(path).map_err(|e|io_error("cannot check configuration permissions",path,e))?.permissions();
-            if perms.readonly(){return Err(error("Configuration is read-only; edit manually"));}
-            temp.as_file().set_permissions(perms)
-                .map_err(|e|io_error("cannot preserve configuration permissions",path,e))?;
-        }
-        temp.write_all(&preview.candidate).and_then(|_|temp.as_file().sync_all())
-            .map_err(|e|io_error("cannot write configuration",path,e))?;
-        self.inner.ensure_unchanged()?;
-        if self.inner.original.is_some(){
-            temp.persist(path).map_err(|e|io_error("cannot replace configuration",path,e.error))?;
-        }else{
-            temp.persist_noclobber(path).map_err(|e|io_error("cannot create configuration",path,e.error))?;
-        }
-        self.inner.original=Some(preview.candidate);
-        self.inner.config=preview.config;
-        Ok(())
+        // Every Hoek writer now uses the same validated, locked atomic
+        // commit helper. Candidate bytes are private and revalidated there.
+        self.inner.commit_validated_bytes(preview.candidate, preview.config)
     }
 }
 

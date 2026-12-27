@@ -89,7 +89,7 @@ namespace HoekWorkareaQa {
         [DllImport("user32.dll",SetLastError=true)]
         [return:MarshalAs(UnmanagedType.Bool)]
         internal static extern bool EnumDisplayMonitors(IntPtr dc,IntPtr clip,MonitorProc proc,IntPtr data);
-        [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
         [return:MarshalAs(UnmanagedType.Bool)]
         internal static extern bool GetMonitorInfoW(IntPtr monitor,ref MonitorInfo info);
         [DllImport("user32.dll",SetLastError=true)]

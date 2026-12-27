@@ -24,7 +24,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*, Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetSystemDirectoryW,
-        Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}},
+        Threading::{CreateMutexW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 const CLASS:&str="HoekControlHubWindow";
@@ -92,11 +92,26 @@ fn same_file(a:&Path,b:&Path)->bool{
         _=>a==b,
     }
 }
-/// Identify only the documented Hoek controller window and its exact sibling
-/// executable, never scan application processes or act on a class name alone.
-fn verified_controller(exe:&Path)->Result<Option<HWND>,()> {
+/// Verified HWND identity for the same installation. Creation time comes
+/// from the already-open limited query handle; no process enumeration or
+/// new background monitor. It distinguishes a restarted controller even
+/// when a timer never observes the inactive interval.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct WindowIdentity{hwnd:HWND,pid:u32,creation:u64}
+
+unsafe fn same_window_class(h:HWND,pid:u32,class:&[u16])->bool{
+    if h.is_null() || IsWindow(h)==0{return false;}
+    let mut current=0u32;
+    GetWindowThreadProcessId(h,&mut current);
+    if current!=pid{return false;}
+    let mut name=[0u16;128];
+    let len=GetClassNameW(h,name.as_mut_ptr(),name.len() as i32);
+    len>0 && class.last()==Some(&0) && name[..len as usize]==class[..class.len()-1]
+}
+
+fn verify_class_window(class:&[u16],expected:impl FnOnce(&Path)->bool)->Result<Option<WindowIdentity>,()>{
     unsafe{
-        let h=FindWindowW(wide("HoekControllerWindow").as_ptr(),null());
+        let h=FindWindowW(class.as_ptr(),null());
         if h.is_null(){return Ok(None);}
         let mut pid=0u32;
         GetWindowThreadProcessId(h,&mut pid);
@@ -106,42 +121,64 @@ fn verified_controller(exe:&Path)->Result<Option<HWND>,()> {
         let proc=Handle(proc);
         let mut buf=vec![0u16;32768];
         let mut len=buf.len() as u32;
-        if QueryFullProcessImageNameW(proc.0,0,buf.as_mut_ptr(),&mut len)==0{
-            return Err(());
-        }
+        if QueryFullProcessImageNameW(proc.0,0,buf.as_mut_ptr(),&mut len)==0
+            || len==0 || len as usize>buf.len(){return Err(());}
         let path=PathBuf::from(OsString::from_wide(&buf[..len as usize]));
-        if !["hoek-wm.exe","hoek-session.exe"].iter().any(|name|same_file(&path,&exe.with_file_name(name))){
-            return Err(());
-        }
-        let mut after=0u32;
-        GetWindowThreadProcessId(h,&mut after);
-        if after!=pid || IsWindow(h)==0{return Err(());}
-        Ok(Some(h))
+        if !expected(&path){return Err(());}
+        let mut created:FILETIME=std::mem::zeroed();
+        let mut exited:FILETIME=std::mem::zeroed();
+        let mut kernel:FILETIME=std::mem::zeroed();
+        let mut user:FILETIME=std::mem::zeroed();
+        if GetProcessTimes(proc.0,&mut created,&mut exited,&mut kernel,&mut user)==0
+            || !same_window_class(h,pid,class){return Err(());}
+        let creation=((created.dwHighDateTime as u64)<<32)|created.dwLowDateTime as u64;
+        Ok(Some(WindowIdentity{hwnd:h,pid,creation}))
     }
 }
-fn session_status(exe:&Path)->Status{
-    let h=match verified_controller(exe){
-        Ok(None)=>return Status::Inactive,
-        Ok(Some(h))=>h,
-        Err(())=>return Status::Other,
+
+fn verified_controller_identity(exe:&Path)->Result<Option<WindowIdentity>,()>{
+    verify_class_window(&wide("HoekControllerWindow"),|path|{
+        ["hoek-wm.exe","hoek-session.exe"].iter().any(|name|same_file(path,&exe.with_file_name(name)))
+    })
+}
+fn verified_controller(exe:&Path)->Result<Option<HWND>,()>{
+    verified_controller_identity(exe).map(|id|id.map(|id|id.hwnd))
+}
+
+/// Focus only the matching launcher/hub executable of this installation.
+/// A named mutex or a window class alone is not proof of ownership.
+pub(crate) fn verified_instance(exe:&Path,class:&[u16])->Result<Option<HWND>,()>{
+    verify_class_window(class,|path|same_file(path,exe)).map(|id|id.map(|id|id.hwnd))
+}
+
+fn session_snapshot(exe:&Path)->(Status,Option<WindowIdentity>){
+    let identity=match verified_controller_identity(exe){
+        Ok(None)=>return (Status::Inactive,None),
+        Ok(Some(id))=>id,
+        Err(())=>return (Status::Other,None),
     };
     unsafe{
+        let h=identity.hwnd;
         let property=|key:&str|GetPropW(h,wide(key).as_ptr()) as usize;
         let ws=property("Hoek.ActiveWorkspace");
         let desktop_count=property("Hoek.WorkspaceCount");
         let desktop_backend=property("Hoek.DesktopBackend");
         let taskbar=property("Hoek.TaskbarMode");
-        if ws==0 && desktop_backend==0 && taskbar==0{return Status::Starting;}
-        let windows=property("Hoek.ManagedCount");
-        let fallback=diagnostic_count(property("Hoek.HotkeyFallbackTotal"),property("Hoek.HotkeyFallbackMask"));
-        let unavailable=diagnostic_count(property("Hoek.HotkeyUnavailableTotal"),property("Hoek.HotkeyUnavailableMask"));
-        Status::Active{workspace:ws,desktop_count,desktop_backend,
-            managed:windows.checked_sub(1),fallback,unavailable,taskbar,
-            keyboard_requested:property("Hoek.KeyboardProfileRequested"),
-            keyboard_effective:property("Hoek.KeyboardProfileEffective"),
-            logical_hook:property("Hoek.LogicalHookStatus")}
+        let status=if ws==0 && desktop_backend==0 && taskbar==0{Status::Starting}else{
+            let windows=property("Hoek.ManagedCount");
+            let fallback=diagnostic_count(property("Hoek.HotkeyFallbackTotal"),property("Hoek.HotkeyFallbackMask"));
+            let unavailable=diagnostic_count(property("Hoek.HotkeyUnavailableTotal"),property("Hoek.HotkeyUnavailableMask"));
+            Status::Active{workspace:ws,desktop_count,desktop_backend,
+                managed:windows.checked_sub(1),fallback,unavailable,taskbar,
+                keyboard_requested:property("Hoek.KeyboardProfileRequested"),
+                keyboard_effective:property("Hoek.KeyboardProfileEffective"),
+                logical_hook:property("Hoek.LogicalHookStatus")}
+        };
+        if !same_window_class(h,identity.pid,&wide("HoekControllerWindow")){return (Status::Other,None);}
+        (status,Some(identity))
     }
 }
+fn session_status(exe:&Path)->Status{session_snapshot(exe).0}
 fn diagnostic_count(encoded:usize,mask:usize)->u32 {
     encoded.checked_sub(1).and_then(|n|u32::try_from(n).ok())
         .unwrap_or_else(||(mask&0x7fff).count_ones())
@@ -211,9 +248,33 @@ fn shortcut(mods:u32,key:u32)->String{
     };
     parts.push(key);parts.join("+")
 }
+fn unpack_reported_chord(packed:usize)->Option<String>{
+    if packed==0{return None;}
+    let modifiers=packed>>16;
+    let key=packed&0xffff;
+    if modifiers&!31!=0 || key==0 || key>0xff{return None;}
+    Some(shortcut(modifiers as u32,key as u32))
+}
+
+fn controller_chord(requested:usize,accepted:usize,unavailable:bool)->String{
+    let request=unpack_reported_chord(requested);
+    let actual=unpack_reported_chord(accepted);
+    match (request,actual){
+        (Some(_),Some(a)) if requested==accepted=>format!("accepted {a}"),
+        (Some(r),Some(a))=>format!("accepted {a} (fallback from {r})"),
+        (Some(r),None) if accepted==0=>format!("requested {r}; unavailable"),
+        (Some(r),None)=>format!("requested {r}; accepted status invalid"),
+        (None,Some(a)) if requested==0=>format!("accepted {a}; request not reported"),
+        (None,Some(a))=>format!("accepted {a}; request status invalid"),
+        (None,None) if requested!=0 || accepted!=0=>"invalid controller status".into(),
+        (None,None) if unavailable=>"unavailable; request not reported".into(),
+        (None,None)=>"not reported (or disabled)".into(),
+    }
+}
+
 fn guide(config:&hoek_config::Config,exe:&Path)->Result<String,String>{
     let bindings=config.bindings().map_err(|e|e.to_string())?;
-    let controller=verified_controller(exe).ok().flatten();
+    let controller=verified_controller_identity(exe).ok().flatten();
     let next_taskbar = if !config.desktop.replace_taskbar {"keep native taskbar"} else {
         match config.desktop.taskbar_mode {
             hoek_config::TaskbarMode::AutoHide => "auto-hide native taskbar",
@@ -225,11 +286,10 @@ fn guide(config:&hoek_config::Config,exe:&Path)->Result<String,String>{
         hoek_config::KeyboardProfile::HoekMod=>profile_label(2),
         hoek_config::KeyboardProfile::F24Mod=>profile_label(3),
     };
-    let mut text=format!("NEXT ACTIVATION\r\nConfigured taskbar: {next_taskbar}.\r\nConfigured keyboard: {next_keyboard}.\r\nWorkspaces: native Windows desktops only (supported OS required).\r\nHoek Mod uses left Win; right Win stays native. F24 requires external mapping.\r\nThe active status above is independent of these preferences.\r\n\r\nSHORTCUTS\r\nAccepted chords are shown when reported; OS registration or hook installation does not prove interactive routing.\r\n\r\n");
-    let unavailable=controller.map_or(0,|h|unsafe{GetPropW(h,wide("Hoek.HotkeyUnavailableMask").as_ptr()) as usize});
-    let desktop_backend=controller.map_or(0,|h|unsafe{GetPropW(h,wide("Hoek.DesktopBackend").as_ptr()) as usize});
-    // Include actions which were enabled in the active session but disabled
-    // in the just-edited config. Read properties only from the verified HWND.
+    let mut text=format!("NEXT ACTIVATION\r\nConfigured taskbar: {next_taskbar}.\r\nConfigured keyboard: {next_keyboard}.\r\nWorkspaces: native Windows desktops only (supported OS required).\r\nHoek Mod uses left Win; right Win stays native. F24 requires external mapping.\r\nThe active status above is independent of these preferences.\r\n\r\nSHORTCUTS\r\nNext = saved config. Controller = separately reported requested/accepted chord. Acceptance does not prove interactive delivery.\r\n\r\n");
+    // Include actions formerly enabled by the actual session even if
+    // disabled in the just-edited next config. Never substitute next config
+    // for missing requested/effective controller properties.
     let mut actions=std::collections::BTreeMap::new();
     if controller.is_some(){
         for b in hoek_config::Config::default().bindings().map_err(|e|e.to_string())?{
@@ -239,34 +299,36 @@ fn guide(config:&hoek_config::Config,exe:&Path)->Result<String,String>{
     for b in bindings{
         actions.insert(b.action,Some(shortcut(b.modifiers,b.vk)));
     }
-    let unpack=|packed:usize|shortcut((packed>>16) as u32,(packed&0xffff) as u32);
-    for (action,configured) in actions{
-        let mut chord=configured.clone().unwrap_or_else(||"Disabled in config".into());
-        if let Some(h)=controller{
+    let mut reports=std::collections::BTreeMap::new();
+    let mut desktop_backend=0usize;
+    if let Some(identity)=controller{
+        let h=identity.hwnd;
+        let unavailable=unsafe{GetPropW(h,wide("Hoek.HotkeyUnavailableMask").as_ptr()) as usize};
+        desktop_backend=unsafe{GetPropW(h,wide("Hoek.DesktopBackend").as_ptr()) as usize};
+        for action in actions.keys(){
             let requested=unsafe{GetPropW(h,wide(format!("Hoek.HotkeyRequested.{action}")).as_ptr()) as usize};
-            let registered=unsafe{GetPropW(h,wide(format!("Hoek.Hotkey.{action}")).as_ptr()) as usize};
-            if requested!=0{
-                let target=unpack(requested);
-                chord=if registered==0 {format!("{target} (unavailable)")}
-                    else if requested!=registered {format!("{} (fallback; requested {target})",unpack(registered))}
-                    else{target.clone()};
-                if configured.as_deref()!=Some(target.as_str()){
-                    chord.push_str(&format!(" [next session: {}]",configured.as_deref().unwrap_or("disabled")));
-                }
-            }else if let Some(bit)=reported_hotkey_bit(&action){
-                // Compatibility with controllers that only publish navigation
-                // properties and known fallback/unavailable masks.
-                if unavailable & (1usize<<bit)!=0 {chord=format!("{chord} (unavailable)");}
-                else if registered!=0{
-                    let actual=unpack(registered);
-                    if actual!=chord{chord=format!("{actual} (accepted; configured {chord})");}
-                }else if configured.is_none(){continue;}
-            }else if configured.is_none(){continue;}
+            let accepted=unsafe{GetPropW(h,wide(format!("Hoek.Hotkey.{action}")).as_ptr()) as usize};
+            let unavailable=reported_hotkey_bit(action).is_some_and(|bit|unavailable&(1usize<<bit)!=0);
+            reports.insert(action.clone(),controller_chord(requested,accepted,unavailable));
         }
-        if controller.is_some() && desktop_backend!=2 && action.contains("workspace") {
-            chord.push_str(" (native desktop status unavailable)");
+    }
+    // A guide refresh is explicitly bounded. Verify the exact same process
+    // creation identity after reading its properties; discard mixed reports.
+    let stable=controller.is_some()&&verified_controller_identity(exe).ok().flatten()==controller;
+    if controller.is_some()&&!stable{
+        text.push_str("Controller changed during this read. Showing next activation values only; Refresh for current status.\r\n\r\n");
+    }
+    for (action,configured) in actions{
+        let next=configured.as_deref().unwrap_or("disabled");
+        text.push_str(&format!("{}  —  Next: {next}",action.replace('-'," ")));
+        if stable{
+            let report=reports.get(&action).map(String::as_str).unwrap_or("not reported");
+            text.push_str(&format!("  |  Controller: {report}"));
+            if desktop_backend!=2&&action.contains("workspace"){
+                text.push_str(" (native desktop status unavailable)");
+            }
         }
-        text.push_str(&format!("{chord}  —  {}\r\n",action.replace('-'," ")));
+        text.push_str("\r\n");
     }
     text.push_str("\r\nEmergency: use the active quit chord if available, or run hoek-session.exe --deactivate. For interrupted sessions, use Recover while inactive.\r\n");
     Ok(text)
@@ -337,6 +399,41 @@ fn launch(exe:&Path,explicit:Option<&Path>,action:SessionAction)->Result<Child,S
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum SessionAction{Activate,Deactivate,Recover}
 struct Pending{action:SessionAction,child:Child,since:Instant}
+
+/// Read-only updater checks are not a session reservation. Deactivate may
+/// explicitly supersede a still-starting Activate once its controller has
+/// been verified; never send a second activation or concurrent recovery.
+fn session_action_allowed(action:SessionAction,status:Status,pending:Option<SessionAction>,valid:bool)->bool{
+    match action{
+        SessionAction::Activate=>pending.is_none()&&valid&&status==Status::Inactive,
+        SessionAction::Deactivate=>matches!(status,Status::Active{..}|Status::Starting)
+            && matches!(pending,None|Some(SessionAction::Activate)),
+        SessionAction::Recover=>pending.is_none()&&status==Status::Inactive,
+    }
+}
+fn command_finished(action:SessionAction,success:bool,status:Status)->&'static str{
+    if !success{return match action{
+        SessionAction::Activate=>"Activation failed; read the error dialog and current verified status.",
+        SessionAction::Deactivate=>"Deactivation failed; recovery is not confirmed. Read the error dialog.",
+        SessionAction::Recover=>"Recovery failed; unresolved records may remain. Read the error dialog.",
+    };}
+    match (action,status){
+        (SessionAction::Activate,Status::Active{..})=>"Hoek is active (verified controller).",
+        (SessionAction::Activate,_)=>"Activation command exited, but no verified active controller was observed. Activation not confirmed.",
+        (SessionAction::Deactivate,Status::Inactive)=>"Deactivation command reported success; no active controller observed.",
+        (SessionAction::Deactivate,_)=>"Deactivation command exited, but a controller is still present or unverified. Deactivation not confirmed.",
+        (SessionAction::Recover,Status::Inactive)=>"Recovery command reported success; no active controller observed.",
+        (SessionAction::Recover,_)=>"Recovery command exited, but a controller is present or unverified. Recovery not confirmed.",
+    }
+}
+fn still_waiting(action:SessionAction)->&'static str{
+    match action{
+        SessionAction::Activate=>"Activation is still pending. A second activation was not sent. Deactivate is available once the controller is verified.",
+        SessionAction::Deactivate=>"Deactivation is still pending; no forced stop. Recovery is not yet confirmed.",
+        SessionAction::Recover=>"Recovery is still pending; no second recovery was sent.",
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum UpdateAction{Trust,Check}
 struct UpdateResult{action:UpdateAction,success:bool,code:Option<i32>,text:String}
@@ -482,9 +579,14 @@ unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     }
     DefWindowProcW(h,msg,w,l)
 }
-unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState){
+unsafe fn show(h:HWND,status:Status,pending:Option<SessionAction>,valid:bool,update:&UpdateState){
     let summary=match status{
-        Status::Inactive=>format!("Hoek {}   ·   INACTIVE",env!("CARGO_PKG_VERSION")),
+        Status::Inactive=>match pending{
+            Some(SessionAction::Activate)=>"Hoek · ACTIVATION PENDING · controller not yet observed".into(),
+            Some(SessionAction::Deactivate)=>"Hoek · DEACTIVATION PENDING · waiting for command/recovery".into(),
+            Some(SessionAction::Recover)=>"Hoek · RECOVERY PENDING · no active controller".into(),
+            None=>format!("Hoek {}   ·   INACTIVE",env!("CARGO_PKG_VERSION")),
+        },
         Status::Starting=>"Hoek · STARTING / STOPPING".into(),
         Status::Active{workspace,desktop_count,desktop_backend,managed,fallback,unavailable,taskbar,keyboard_requested,keyboard_effective,logical_hook}=>format!(
             "Hoek {}   ·   ACTIVE   ·   {}{}\r\n{}\r\n{}\r\n{fallback} shortcut fallback(s) · {unavailable} unavailable",env!("CARGO_PKG_VERSION"),
@@ -493,16 +595,18 @@ unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState)
         Status::Other=>"Another or unverified Hoek controller is present. No session commands sent.".into(),
     };
     set_text(h,ID_STATUS,&summary);
-    let free=!pending && !update.busy;
-    enable(h,ID_ACTIVATE,free && valid && status==Status::Inactive);
-    enable(h,ID_DEACTIVATE,free && matches!(status,Status::Active{..}|Status::Starting));
-    enable(h,ID_RECOVER,free && status==Status::Inactive);
+    // Checks/trust parsing are read-only; never block a native Deactivate or
+    // other permitted session command just because a signed check is busy.
+    enable(h,ID_ACTIVATE,session_action_allowed(SessionAction::Activate,status,pending,valid));
+    enable(h,ID_DEACTIVATE,session_action_allowed(SessionAction::Deactivate,status,pending,valid));
+    enable(h,ID_RECOVER,session_action_allowed(SessionAction::Recover,status,pending,valid));
+    let free=pending.is_none()&&!update.busy;
     enable(h,ID_REFRESH,!update.busy);
-    enable(h,ID_SETTINGS,!update.busy && !pending);
-    enable(h,ID_HOTKEYS,!update.busy && !pending);
-    enable(h,ID_OVERVIEW,!update.busy && !pending);
-    enable(h,ID_WIDTHS,!update.busy && !pending);
-    enable(h,ID_WIDGETS,!update.busy && !pending);
+    enable(h,ID_SETTINGS,free);
+    enable(h,ID_HOTKEYS,free);
+    enable(h,ID_OVERVIEW,free);
+    enable(h,ID_WIDTHS,free);
+    enable(h,ID_WIDGETS,free);
     enable(h,ID_CHECK,free && update.trusted);
     // Maintenance coordinator is not integrated; no install action exists.
     enable(h,ID_INSTALL,false);
@@ -524,9 +628,21 @@ pub fn run()->Result<(),String>{
         if mutex.is_null(){return Err(format!("Hub instance guard failed: {err}"));}
         let _instance=Handle(mutex);
         if err==ERROR_ALREADY_EXISTS{
-            let h=FindWindowW(wide(CLASS).as_ptr(),null());
-            if !h.is_null(){ShowWindowAsync(h,SW_SHOWNORMAL);SetForegroundWindow(h);}
-            return Ok(());
+            let name=wide(CLASS);
+            // The first instance may own the mutex before creating/showing its
+            // HWND. Wait only briefly, and never foreground a different
+            // installation or a class-name lookalike.
+            for _ in 0..50{
+                if let Ok(Some(existing))=verified_instance(&exe,&name){
+                    if IsWindowVisible(existing)!=0{
+                        ShowWindowAsync(existing,SW_SHOWNORMAL);
+                        SetForegroundWindow(existing);
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Err("A Hoek hub is already starting or belongs to another installation. No second hub was opened.".into());
         }
         let colors=hoek_config::load(explicit.as_deref()).unwrap_or_default().appearance;
         let theme=Theme{bg:color(colors.background),fg:color(colors.foreground),accent:color(colors.accent),
@@ -569,12 +685,13 @@ pub fn run()->Result<(),String>{
         let mut pending:Option<Pending>=None;
         // Linked renderer is dormant; no geometry source call at startup.
         let mut overview=overview_entry::OverviewController::new();
-        show(h,session_status(&exe),false,valid,&update);
+        show(h,session_status(&exe),None,valid,&update);
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);
         SetFocus(GetDlgItem(h,if valid && session_status(&exe)==Status::Inactive{ID_ACTIVATE}else{ID_CONFIG}));
         if SetTimer(h,1,700,None)==0{return Err("Cannot monitor Hoek session status".into());}
         let tabs=[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER,ID_SETTINGS,ID_HOTKEYS,ID_WIDTHS,ID_CONFIG,ID_WIDGETS,ID_OVERVIEW,ID_DOCS,ID_REFRESH,ID_CHECK,ID_INSTALL,ID_GUIDE];
-        let mut last_active=matches!(session_status(&exe),Status::Active{..});
+        let (initial_status,mut last_controller)=session_snapshot(&exe);
+        let mut last_active=matches!(initial_status,Status::Active{..});
         let mut msg:MSG=std::mem::zeroed();
         loop{
             let next=GetMessageW(&mut msg,null_mut(),0,0);
@@ -600,39 +717,51 @@ pub fn run()->Result<(),String>{
                 }
                 continue;
             }
-            if key==VK_RETURN && msg.hwnd!=hotkeys && IsWindowEnabled(msg.hwnd)!=0{
+            if key==VK_RETURN && (msg.lParam as usize&(1usize<<30))==0
+                && msg.hwnd!=hotkeys && IsWindowEnabled(msg.hwnd)!=0{
                 let id=GetDlgCtrlID(msg.hwnd);
                 if tabs.contains(&id){PostMessageW(h,ACTION,id as usize,0);continue;}
             }
             if msg.hwnd==h && msg.message==WM_TIMER && msg.wParam==1{
-                let status=session_status(&exe);
-                // Scalar status only revokes presentation; no geometry query.
-                overview.observe_session(status);
-                let active=matches!(status,Status::Active{..});
-                if active!=last_active{
-                    last_active=active;
-                    let (ok,text)=read_guide(explicit.as_deref(),&exe);valid=ok;
-                    SetWindowTextW(hotkeys,wide(text).as_ptr());
-                }
+                let (mut status,mut identity)=session_snapshot(&exe);
                 let mut clear=false;
                 if let Some(p)=pending.as_mut(){
                     match p.child.try_wait(){
                         Ok(Some(exit))=>{
+                            // The process exit and controller transition can
+                            // happen together. Re-observe before reporting.
+                            (status,identity)=session_snapshot(&exe);
                             clear=true;
-                            set_text(h,ID_HINT,if exit.success(){"Hoek command finished."}else{"Hoek command failed; read the error dialog. Recovery is not confirmed."});
+                            set_text(h,ID_HINT,command_finished(p.action,exit.success(),status));
                         }
                         Ok(None) if p.action==SessionAction::Activate && matches!(status,Status::Active{..})=>{
-                            clear=true;set_text(h,ID_HINT,"Hoek is active. Close the hub any time.");
+                            clear=true;set_text(h,ID_HINT,"Hoek is active (verified controller). Close the hub any time.");
                         }
-                        Ok(None) if p.action==SessionAction::Activate && p.since.elapsed()>Duration::from_secs(12)=>{
-                            clear=true;set_text(h,ID_HINT,"Activation is taking longer than expected. No process was forcibly stopped.");
+                        Ok(None) if p.since.elapsed()>Duration::from_secs(12)=>{
+                            // Keep tracking the actual outstanding child.
+                            // Timeout wording is not permission to start a
+                            // duplicate activation/recovery command.
+                            set_text(h,ID_HINT,still_waiting(p.action));
                         }
-                        Err(_)=>{clear=true;set_text(h,ID_HINT,"Unable to verify command completion.");}
+                        Err(_) if p.action==SessionAction::Activate && matches!(status,Status::Active{..})=>{
+                            clear=true;set_text(h,ID_HINT,"Hoek is active (verified controller); activation process status unavailable.");
+                        }
+                        Err(_)=>{
+                            set_text(h,ID_HINT,"Unable to verify command completion. No duplicate command sent; close and reopen the hub to recheck if needed.");
+                        }
                         _=>{}
                     }
                 }
                 if clear{pending=None;}
-                update.refresh();show(h,status,pending.is_some(),valid,&update);
+                // Scalar status only revokes presentation; no geometry query.
+                overview.observe_session(status);
+                let active=matches!(status,Status::Active{..});
+                if active!=last_active || identity!=last_controller{
+                    last_active=active;last_controller=identity;
+                    let (ok,text)=read_guide(explicit.as_deref(),&exe);valid=ok;
+                    SetWindowTextW(hotkeys,wide(text).as_ptr());
+                }
+                update.refresh();show(h,status,pending.as_ref().map(|p|p.action),valid,&update);
                 continue;
             }
             if msg.hwnd==h && msg.message==ACTION{
@@ -640,15 +769,18 @@ pub fn run()->Result<(),String>{
                 if id==0{current_font=font(h);layout(h);continue;}
                 let status=session_status(&exe);
                 let action=match id{
-                    ID_ACTIVATE if valid && status==Status::Inactive=>Some(SessionAction::Activate),
-                    ID_DEACTIVATE if matches!(status,Status::Active{..}|Status::Starting)=>Some(SessionAction::Deactivate),
-                    ID_RECOVER if status==Status::Inactive=>Some(SessionAction::Recover),
+                    ID_ACTIVATE=>Some(SessionAction::Activate),
+                    ID_DEACTIVATE=>Some(SessionAction::Deactivate),
+                    ID_RECOVER=>Some(SessionAction::Recover),
                     _=>None,
                 };
                 if let Some(action)=action{
-                    if pending.is_none()&&!update.busy{
+                    if session_action_allowed(action,status,pending.as_ref().map(|p|p.action),valid){
                         overview.close();
                         match launch(&exe,explicit.as_deref(),action){
+                            // Explicit Deactivate may supersede pending
+                            // Activation after controller verification.
+                            // Dropping the child handle never kills it.
                             Ok(child)=>{pending=Some(Pending{action,child,since:Instant::now()});set_text(h,ID_HINT,"Hoek command in progress…");}
                             Err(e)=>set_text(h,ID_HINT,&e),
                         }
@@ -721,7 +853,7 @@ pub fn run()->Result<(),String>{
                     ID_CHECK if pending.is_none()=>update.start(&exe,UpdateAction::Check),
                     _=>{}
                 }}
-                show(h,session_status(&exe),pending.is_some(),valid,&update);
+                show(h,session_status(&exe),pending.as_ref().map(|p|p.action),valid,&update);
                 continue;
             }
             TranslateMessage(&msg);DispatchMessageW(&msg);
@@ -766,4 +898,40 @@ mod tests{
         assert_eq!(shortcut(3,0x25),"Ctrl+Alt+Left");
         assert_eq!(shortcut(4,0x87),"Shift+F24");
     }
+    fn active_status_for_test()->Status{
+        Status::Active{workspace:1,desktop_count:2,desktop_backend:2,managed:Some(3),
+            fallback:0,unavailable:0,taskbar:1,keyboard_requested:1,keyboard_effective:1,logical_hook:0}
+    }
+    #[test]fn pending_commands_never_allow_duplicate_activation(){
+        use SessionAction::*;
+        assert!(session_action_allowed(Activate,Status::Inactive,None,true));
+        assert!(!session_action_allowed(Activate,Status::Inactive,Some(Activate),true));
+        assert!(!session_action_allowed(Recover,Status::Inactive,Some(Activate),true));
+        assert!(!session_action_allowed(Deactivate,Status::Inactive,Some(Activate),true));
+        assert!(session_action_allowed(Deactivate,Status::Starting,Some(Activate),false));
+        assert!(session_action_allowed(Deactivate,active_status_for_test(),None,false));
+        assert!(!session_action_allowed(Deactivate,active_status_for_test(),Some(Deactivate),true));
+        assert!(!session_action_allowed(Deactivate,Status::Other,None,true));
+        assert!(!session_action_allowed(Recover,Status::Other,None,true));
+    }
+    #[test]fn command_exit_does_not_infer_verified_session_state(){
+        use SessionAction::*;
+        assert!(command_finished(Activate,true,Status::Inactive).contains("not confirmed"));
+        assert!(command_finished(Deactivate,true,active_status_for_test()).contains("not confirmed"));
+        assert!(command_finished(Recover,false,Status::Inactive).contains("failed"));
+        assert!(command_finished(Deactivate,true,Status::Inactive).contains("reported success"));
+        assert!(still_waiting(Activate).contains("second activation was not sent"));
+    }
+    #[test]fn missing_controller_reports_never_borrow_next_config(){
+        let win_d=(8usize<<16)|0x44;
+        let fallback=(11usize<<16)|0x20;
+        assert_eq!(controller_chord(0,0,false),"not reported (or disabled)");
+        assert_eq!(controller_chord(0,0,true),"unavailable; request not reported");
+        assert_eq!(controller_chord(win_d,0,false),"requested Win+D; unavailable");
+        assert_eq!(controller_chord(win_d,fallback,false),"accepted Win+Ctrl+Alt+Space (fallback from Win+D)");
+        assert_eq!(controller_chord(0,fallback,false),"accepted Win+Ctrl+Alt+Space; request not reported");
+        assert_eq!(controller_chord(win_d,win_d,false),"accepted Win+D");
+        assert_eq!(controller_chord(32usize<<16,0,false),"invalid controller status");
+    }
+
 }
