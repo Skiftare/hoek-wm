@@ -32,6 +32,7 @@ static CTRL: AtomicUsize = AtomicUsize::new(0);
 static DIRTY: AtomicU32 = AtomicU32::new(0);
 static DRAG_END: AtomicUsize = AtomicUsize::new(0);
 static DRAGGING: AtomicUsize = AtomicUsize::new(0);
+static EXPLORER_RESTART:AtomicU32=AtomicU32::new(0);
 fn signal(bits: u32) {
     let c = CTRL.load(Ordering::Acquire) as HWND;
     if !c.is_null() && DIRTY.fetch_or(bits, Ordering::AcqRel) == 0 {
@@ -100,6 +101,9 @@ unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
     PostMessageW(c, QUIT, 0, 0)
 }
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg!=0 && msg==EXPLORER_RESTART.load(Ordering::Acquire){
+        signal(SYNC|DISCOVER);return 0;
+    }
     match msg {
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
             signal(SYNC | DISCOVER);
@@ -290,7 +294,57 @@ fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (us
 }
 /// A successful spawn is not proof of a functioning panel. Before changing
 /// native taskbar settings, wait briefly for a genuine Hoek panel HWND.
-fn wait_panel(owned:&mut Option<OwnedPanel>)->Result<(),String>{
+/// A validated panel process handle is held throughout a replacement session.
+/// Waiting on it together with the Win32 message queue detects a dead panel
+/// even while Hoek is idle, without a periodic polling service.
+struct PanelWatch {hwnd:HWND,pid:u32,process:HANDLE}
+impl Drop for PanelWatch {fn drop(&mut self){unsafe{CloseHandle(self.process);}}}
+impl PanelWatch{
+    fn open(hwnd:HWND,pid:u32)->Result<Self,String>{
+        use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+        let process=unsafe{OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid)};
+        if process.is_null(){return Err("Cannot monitor Hoek panel lifetime".into())}
+        let result=Self{hwnd,pid,process};
+        if !os::sibling_process(pid,&["hoek-panel.exe"]) || !os::exists(hwnd as usize,pid){
+            return Err("Cannot verify panel process after opening lifetime handle".into())
+        }
+        Ok(result)
+    }
+    fn alive(&self)->bool {
+        (unsafe{WaitForSingleObject(self.process,0)==WAIT_TIMEOUT})
+            && os::exists(self.hwnd as usize,self.pid)
+    }
+    fn ready(&self,single_monitor:bool)->bool{
+        if !self.alive() || (single_monitor && unsafe{GetSystemMetrics(SM_CMONITORS)}!=1){return false}
+        let id=self.hwnd as usize;
+        if !os::visible(id) || os::iconic(id) ||
+           unsafe{GetPropW(self.hwnd,os::wide("Hoek.PanelReady").as_ptr())} as usize!=1 ||
+           unsafe{GetPropW(self.hwnd,os::wide("Hoek.PanelBottom").as_ptr())} as usize!=1 {return false}
+        // Ready must mean a genuine accepted bottom AppBar, not just a
+        // visible HWND. Work area must stop at or above the bar's top.
+        let Some((work,screen))=os::work(os::mon(id))else{return false};
+        let Some(bar)=os::bounds(id)else{return false};
+        let right=|r:hoek_core::Rect|i64::from(r.x)+i64::from(r.width);
+        let bottom=|r:hoek_core::Rect|i64::from(r.y)+i64::from(r.height);
+        bar.width>0 && bar.height>0 && work.width>0 && work.height>0 &&
+            i64::from(bar.x)>=i64::from(screen.x)-1 && right(bar)<=right(screen)+1 &&
+            i64::from(bar.y)>=i64::from(screen.y) && bottom(bar)<=bottom(screen)+1 &&
+            i64::from(bar.y)+1>=bottom(work)
+    }
+    fn wait_ready(&self,single_monitor:bool)->Result<(),String>{
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while std::time::Instant::now()<until{
+            if !self.alive(){return Err("Hoek panel exited; native taskbar recovery required".into())}
+            if self.ready(single_monitor){return Ok(())}
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err("Hoek panel did not establish a verified bottom work-area reservation".into())
+    }
+}
+fn wait_panel(owned:&mut Option<OwnedPanel>,single_monitor:bool)->Result<PanelWatch,String>{
+    if single_monitor && unsafe{GetSystemMetrics(SM_CMONITORS)}!=1{
+        return Err("Full Hide requires a single monitor with Hoek's ready bottom panel. Native taskbar unchanged; choose AutoHide for this topology.".into())
+    }
     let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
     while std::time::Instant::now()<until {
         let h=unsafe{FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null())};
@@ -299,13 +353,13 @@ fn wait_panel(owned:&mut Option<OwnedPanel>)->Result<(),String>{
             Some(child.0.id())
         }else{None};
         let pid=os::pid(h as usize);
-        if !h.is_null() && os::sibling_process(pid,&["hoek-panel.exe"])
-            && spawned_pid.is_none_or(|expected|expected==pid)
-            && unsafe{GetPropW(h,os::wide("Hoek.PanelReady").as_ptr())} as usize==1
-            && unsafe{GetPropW(h,os::wide("Hoek.PanelBottom").as_ptr())} as usize==1 {return Ok(())}
+        if !h.is_null() && spawned_pid.is_none_or(|expected|expected==pid) && os::sibling_process(pid,&["hoek-panel.exe"]){
+            let watch=PanelWatch::open(h,pid)?;
+            if watch.ready(single_monitor){return Ok(watch)}
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    Err("Hoek panel did not start; Windows taskbar was left unchanged".into())
+    Err("Hoek panel did not establish a verified bottom work-area reservation; Windows taskbar was left unchanged".into())
 }
 struct OwnedPanel(std::process::Child);
 impl Drop for OwnedPanel {
@@ -440,6 +494,23 @@ fn recover_inactive()->Result<(),String>{
         if errors.is_empty(){Ok(())}else{Err(errors.join("\n"))}
     }
 }
+/// Panel guardian: only restore a same-install taskbar journal after the WM
+/// process is gone and the panel has removed its AppBar. No window/wallpaper
+/// recovery or process shutdown happens from this automatic path.
+fn recover_taskbar_if_orphan()->Result<(),String>{
+    unsafe{
+        let lock=CreateMutexW(null(),0,os::wide("Local\\Hoek.WindowManager.v1").as_ptr());
+        let err=GetLastError();
+        if lock.is_null(){return Err("Cannot verify inactive Hoek session for taskbar recovery".into())}
+        if err==ERROR_ALREADY_EXISTS{CloseHandle(lock);return Ok(())}
+        let panel=FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null());
+        let result=if !panel.is_null(){
+            Err("A Hoek panel is still active; automatic taskbar recovery postponed. Run --deactivate or --recover explicitly.".into())
+        }else{crate::taskbar::recover_owned_pending()};
+        CloseHandle(lock);
+        result
+    }
+}
 fn quit_existing()->Result<(),String>{
     let mut errors=Vec::new();
     for result in [
@@ -552,6 +623,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
         if a == "--quit" || a == "--deactivate" {
             return quit_existing();
         }
+        if a=="--recover-taskbar-if-orphan"{return recover_taskbar_if_orphan();}
         if a=="--recover"{return recover_inactive();}
         if a == "--check-hotkeys" {
             probing = true;
@@ -606,17 +678,30 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     control.listen()?;
     let panel_enabled=with_panel && cfg.panel.enabled;
     let replace_taskbar=panel_enabled && cfg.desktop.replace_taskbar;
+    let taskbar_mode=cfg.desktop.taskbar_mode;
+    let full_hide=replace_taskbar && taskbar_mode==hoek_config::TaskbarMode::Hide;
+    if full_hide && unsafe{GetSystemMetrics(SM_CMONITORS)}!=1{
+        return Err("Full taskbar replacement requires one monitor. Choose AutoHide for multi-monitor systems; nothing was hidden.".into())
+    }
+    EXPLORER_RESTART.store(unsafe{RegisterWindowMessageW(os::wide("TaskbarCreated").as_ptr())},Ordering::Release);
     let mut wallpaper=crate::wallpaper::SessionWallpaper::start(if with_panel{cfg.desktop.wallpaper.asset_name()}else{None})?;
     let mut mgr=Manager::new(cfg,path.clone(),journal);
     mgr.capture_initial();
     let mut owned_panel=if panel_enabled{launch_panel(path.as_deref())?}else{None};
-    if replace_taskbar{wait_panel(&mut owned_panel)?;}
-    let mut taskbar=crate::taskbar::SessionTaskbar::start(replace_taskbar)?;
+    let panel_watch=if replace_taskbar{Some(wait_panel(&mut owned_panel,full_hide)?)}else{None};
+    let mut taskbar=crate::taskbar::SessionTaskbar::start_mode(replace_taskbar,taskbar_mode)?;
+    if let Some(watch)=&panel_watch{watch.wait_ready(full_hide)?;}
+    if full_hide {
+        if !taskbar.full_hidden(){return Err("Full taskbar hiding was not confirmed; native taskbar recovery requested".into())}
+        taskbar.validate_owned_hidden()?;
+    }
     let ws=unsafe{RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr())};
     let status=unsafe{RegisterWindowMessageW(os::wide("Hoek.StatusChanged.v1").as_ptr())};
     let mut published=0;
     let mut previous_status=(usize::MAX,0,usize::MAX,0);
     let mut timer=false;let mut ack_armed=false;
+    let mut safety_reason:Option<String>=None;
+    control.hotkey_property("Hoek.TaskbarMode",if taskbar.full_hidden(){3}else if replace_taskbar{2}else{1});
     mgr.reconcile(true,true,None);
     publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
     unsafe {
@@ -627,12 +712,28 @@ pub fn run(with_panel: bool) -> Result<(), String> {
             if !ack_armed && mgr.needs_ack() && DRAGGING.load(Ordering::Acquire) == 0 {
                 ack_armed = SetTimer(control.handle, 2, 140, None) != 0;
             }
-            let res = GetMessageW(&mut msg, null_mut(), 0, 0);
-            if res == -1 {
-                return Err(format!("GetMessageW: {}", std::io::Error::last_os_error()));
-            }
-            if res == 0 {
-                break;
+            if let Some(watch)=&panel_watch{
+                if !watch.ready(full_hide) {
+                    safety_reason=Some("The Hoek panel or its validated monitor work area is unavailable. Restoring native taskbar and ending this session.".into());break;
+                }
+                if full_hide {
+                    if let Err(e)=taskbar.validate_owned_hidden(){
+                        safety_reason=Some(format!("Native shell/taskbar changed: {e}. Ending replacement rather than re-hiding."));break;
+                    }
+                }
+                let wait=MsgWaitForMultipleObjectsEx(1,&watch.process,u32::MAX,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                if wait==WAIT_OBJECT_0{
+                    safety_reason=Some("The Hoek panel exited. Restoring native taskbar and ending this session.".into());break;
+                }
+                if wait!=WAIT_OBJECT_0+1{
+                    safety_reason=Some(format!("Panel lifetime wait failed: {}",std::io::Error::last_os_error()));break;
+                }
+                if PeekMessageW(&mut msg,null_mut(),0,0,PM_REMOVE)==0{continue}
+                if msg.message==WM_QUIT{break}
+            }else{
+                let res=GetMessageW(&mut msg,null_mut(),0,0);
+                if res==-1{safety_reason=Some(format!("GetMessageW: {}",std::io::Error::last_os_error()));break}
+                if res==0{break}
             }
             if msg.hwnd == control.handle {
                 if msg.message == QUIT {
@@ -689,8 +790,15 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     }
     control.stop_input();
     drop(owned_panel);
-    let stopped_panel =
-        close_component("HoekPanelWindow", &["hoek-panel.exe"], WM_CLOSE, 1000).is_ok();
+    let stopped_panel = if safety_reason.is_some() && panel_watch.is_some(){
+        let watch=panel_watch.as_ref().unwrap();
+        let live=unsafe{FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null())};
+        live.is_null() || (live==watch.hwnd && watch.alive()
+            && close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,1000).is_ok())
+    } else {
+        close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,1000).is_ok()
+    };
+    drop(panel_watch);
     let stopped_launcher =
         close_component("HoekLauncherWindow", &["hoek-launcher.exe"], WM_CLOSE, 1000).is_ok();
     let taskbar_result=taskbar.restore();
@@ -706,9 +814,12 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     drop(control);
     if n != 0 || !stopped_panel || !stopped_launcher || wallpaper_result.is_err() || taskbar_result.is_err() {
         eprintln!("hoek-wm: deactivation incomplete; {n} windows did not acknowledge restoration; panel stopped={stopped_panel}, launcher stopped={stopped_launcher}");
+        // An automatic safety stop has no requesting process; surface the
+        // reason only after releasing the session singleton.
+        if let Some(reason)=safety_reason{return Err(format!("{reason} Some recovery records remain. Run Hoek --recover."))}
         // The requesting --deactivate process reports this code to its caller.
-        // Do not block GUI session shutdown with a modal dialog here.
         std::process::exit(3);
     }
+    if let Some(reason)=safety_reason{return Err(format!("{reason} Native taskbar recovery completed."))}
     Ok(())
 }

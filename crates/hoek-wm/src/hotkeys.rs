@@ -25,7 +25,7 @@ pub fn can_fallback(requested:Chord,fallback:Chord,error:u32,occupied:&[Chord])-
 }
 pub fn diagnostic_bit(action:&str)->usize{
     let bit=match action{
-        "terminal"=>0,"focus-left"=>1,"focus-right"=>2,"focus-up"=>3,"focus-down"=>4,
+        "terminal"=>0,"focus-left"=>1,"focus-right"=>2,"focus-up"=>3,"focus-down"=>4,"launcher"=>14,
         other=>match other.strip_prefix("workspace-").and_then(|s|s.parse::<usize>().ok()).filter(|&n|(1..=9).contains(&n)){
             Some(n)=>4+n,None=>return 0,
         },
@@ -37,7 +37,7 @@ mod tests{
     use super::*;
     #[test]fn safety_shortcuts_remain_native(){
         assert!(protected(8,0x4c));assert!(protected(3,0x2e));assert!(protected(8|0x4000,0x4c));
-        for key in [0x25,0x26,0x27,0x28,0x31,0x39,0x0d]{assert!(!protected(8,key));}
+        for key in [0x25,0x26,0x27,0x28,0x31,0x39,0x0d,0x44]{assert!(!protected(8,key));}
     }
     #[test]fn fallback_only_on_conflict_and_unused_chord(){
         let wanted=Chord{mods:8,vk:0x0d};let fallback=Chord{mods:11,vk:0x0d};
@@ -52,6 +52,7 @@ mod tests{
         assert_eq!(diagnostic_bit("focus-down"),1<<4);
         assert_eq!(diagnostic_bit("workspace-1"),1<<5);
         assert_eq!(diagnostic_bit("workspace-9"),1<<13);
+        assert_eq!(diagnostic_bit("launcher"),1<<14);
         assert_eq!(diagnostic_bit("workspace-0"),0);
         let c=Chord{mods:11,vk:0x0d};assert_eq!(c.label(),"Win+Ctrl+Alt+Enter");assert_eq!(c.pack(),0x000b000d);
     }

@@ -54,6 +54,59 @@ The report provides limited automated observations for focus and minimize only, 
 5. Controlled crash/recovery: snapshot disposable VM first; use exact documented recovery procedure for test session. Record original settings, whether Hoek restores or offers safe explicit restoration, and whether a second recovery repeats without damage. Do not attempt on real desktop. No test script deliberately crashes/terminates Hoek.
 6. Two monitor, disconnect/reconnect, Explorer restart, integrated-GPU performance, 100/125/150% DPI, actual VS Code/Zed/Firefox/Chrome in fresh profiles: separate manual test rows. Only report application/generic state from a sacrificial profile. No claims of compatibility or performance before execution.
 
+## 0.1.4 acceptance: launcher chord + reversible native taskbar replacement
+
+Run these cases only on a fresh, isolated Win10 x64 and Win11 x64 VM and only after the **exact 0.1.4 candidate's** independent review. This is a pending acceptance matrix, not a claim that the features have passed on either desktop OS. Perform each configuration on a fresh Hoek session with the synthetic QA windows; preserve the real Windows shell. Keep a second way to open the Hoek hub and its direct documented emergency CLI available before testing hidden taskbars.
+
+### Win+D launcher
+
+| Case | Expected, observable result |
+|---|---|
+| Baseline inactive | In the normal untouched desktop, verify native Win+D Show Desktop works on the synthetic windows; press it again to return. Record whether Windows/another app already owns this shortcut. |
+| Stock active | Run `--check-hotkeys` while Hoek is inactive, then activate and inspect the hub's actual requested/registered chord status. Test Win+D manually rather than clicking Apps. If registered, it opens/focuses the Hoek launcher without an extra resident instance or a hidden native key interception. Record actual behavior and whether the system action also occurs unexpectedly. |
+| RegisterHotKey conflict | If Windows rejects the stock Win+D registration with error 1409, the configured stock fallback is Mod+Space (default Mod=Win+Ctrl+Alt), only if the fallback does not conflict with requested or selected chords. Test that actual chord. The hub/check report must clearly identify fallback/conflict; no key injection and no hook to steal a reserved chord. Record exact registration outcome; do not claim Win+D works if only fallback works. |
+| Custom keymap | Use a separate test config with a nonstock Mod/profile or explicit different launcher chord. Verify legacy/custom binding remains respected, no implicit rewriting of the user's config. Optional disabled/conflicting launcher binding must not falsely show as registered. Safe Deactivate remains available. |
+| Repetition / focus | Open via actual registered chord, search for a harmless installed test shortcut, dismiss with Esc, and repeat 10 times. No duplicate window, no unwanted launch when dismissed, no stale focus on the launcher; check both with stock panel disabled and with opt-in lower panel. |
+| Return to native desktop | Deactivate using hub/CLI, repeat Deactivate, and retest native Win+D. The Hoek chord must no longer be registered and native Show Desktop must work as before. If Windows itself changed its reservation during the test, report inconclusive rather than claiming release safety. |
+
+Do not force a global shell chord through a hook, registry rewrite or key-injection helper merely to make this matrix green. Test real registration on both OS versions; native conflicts are legitimate, visible outcomes.
+
+### Lower panel and actual taskbar hide
+
+Test default, auto-hide compatibility mode and real hide separately. The Hoek AppBar is primary-monitor-only; it does not pretend to be a complete native system tray, notifications or Explorer replacement.
+
+| Test configuration | Acceptance criteria |
+|---|---|
+| Default / stock | Panel disabled and `desktop.replace_taskbar=false`. Windows tray, Start, notifications, shell taskbar location/visibility and its auto-hide preference remain untouched. |
+| Enabled bottom panel, not replacing | `[panel] enabled=true; edge="bottom"`, `[desktop] replace_taskbar=false`. Hoek renders a lower AppBar, only on the primary display, with real workspace status; native shell remains as configured. If both bars are visible by design, this mode is not full replacement. |
+| Explicit legacy replacement | Enabled lower panel + `desktop.replace_taskbar=true; taskbar_mode="auto_hide"`. Existing supported reversible auto-hide behavior. Do not confuse transient edge reveal with a fully hidden native taskbar. Deactivate restores original auto-hide preference. |
+| Explicit full hide | Enabled lower panel + `desktop.replace_taskbar=true; taskbar_mode="hide"`. Only after the Hoek lower AppBar is ready and recovery state prepared, the known native taskbar windows are hidden, not just auto-hidden, and the custom primary lower panel remains available. Move pointer to every screen edge and verify native taskbar does not pop back merely because of auto-hide. The normal Windows shell and Start remain usable through supported controls; unsupported native tray functions are not promised by Hoek. Record original and actual work area; check that tiled windows do not overlap Hoek's panel or leave a stale reserved strip. |
+| Invalid/unsafe config | Replacement without an enabled bottom panel or unknown mode must be rejected (no native taskbar changes). Missing/failed AppBar or a shell identity/visibility verification failure must abort or roll back the hide operation, not silently report successful replacement. Incomplete recovery remains explicit and blocks unsafe replacement/uninstall. |
+
+Use baseline auto-hide **off and on** (separate VM sessions); the actual before/after state matters. The synthetic harness records ABM_GETSTATE flags and dummy rectangles only. Those flags cannot prove full native-window visibility. For each test, manually observe **each display's actual native taskbar visibility**, custom panel visibility, edge reveal, and work area; no private desktop screenshots are needed. Record whether secondary native taskbars were enabled in Settings before activation.
+
+#### Multiple displays, Explorer restart and recovery
+
+1. **Two monitors**: with secondary native taskbars enabled, record original primary and secondary taskbars/auto-hide/position and work-area bounds. Apply full hide; verify only the captured, identity-verified original shell taskbar windows are hidden, with the custom lower AppBar on primary. Deactivate: restore each original shell taskbar to its own recorded visibility, no duplicated panel/stale work area, unchanged user shell settings. Repeat with differing display scaling and with secondary taskbars disabled.
+2. **Topology change**: on the disposable VM, disconnect/reconnect a secondary display or change display topology. Newly created/unrecognized taskbar windows must not be re-hidden automatically. Report any temporarily safe coexistence of native bar and Hoek panel; correctness is restoration and an explicit degraded state, not hiding every new window. Verify no unrelated windows are changed based on an old HWND.
+3. **Explorer restart**: while full hide is active, use Task Manager's standard “Restart” action on Windows Explorer in the disposable VM. New Explorer instances/taskbar HWNDs must remain untouched, not re-hidden by a timer. Hoek must not treat a recycled HWND as the earlier shell identity. If the panel can no longer guarantee replacement, report the degraded/rolled-back state; never silently claim a full replacement. On Deactivate or explicit recovery, do not overwrite new Explorer/user settings blindly. Re-activate only after returning to a known safe baseline.
+4. **Daemon/panel lifecycle and crash**: first prove normal Deactivate and the emergency CLI restore both displays. Then take a VM snapshot. For a controlled daemon-exit test, use only the specifically identified sacrificial Hoek session on the disposable VM; the panel should detect the verified exit, remove its own AppBar, and then invoke guarded shell-only orphan recovery. Verify native taskbar visibility/work area restored without closing unrelated dummy/app windows; any remaining window/wallpaper recovery is handled by the documented broader inactive `--recover`. The internal `--recover-taskbar-if-orphan` helper must no-op if an active session owns the lease; never use it to bypass the active manager. If a recovery cannot establish original identity/state, report and stop rather than forcing visibility or deleting durable recovery information.
+5. **Failure and retry**: exercise a VM case where the panel reservation or shell hide cannot be acquired. Confirm partial operations are rolled back before returning error; no invisible native taskbar with no usable Hoek recovery route. Use observed status and the supported Deactivate/Recover commands after the session is inactive. Repeat the command to verify idempotence; test fresh activation only after recovery is confirmed. Do not manufacture failures by changing antivirus settings, killing Explorer on a real PC, editing live shell registry, or manually deleting recovery data.
+6. **Upgrade/uninstall after interruption**: in the disposable VM and with a separately reviewed same-version/upgrade package, observe that an unresolved restoration error prevents file deletion/replacement. A safe uninstall/upgrade requires successful recovery, keeps user config and the recovery tools/assets on failure, and never force-terminates other processes. Existing CI negative fixtures test missing recovery executable; the real shell-state scenario still requires VM execution.
+
+| Per-display / shell checkpoint | Before | Active hide | After Deactivate / recovery |
+|---|---|---|---|
+| Primary native taskbar actual visibility, edge reveal | | | |
+| Secondary native taskbar(s) actual visibility, edge reveal | | | |
+| Native auto-hide setting/ABM state | | | |
+| Hoek primary lower bar visible, workspace status | | | |
+| Usable work area, no stale AppBar reserved space | | | |
+| Explorer restarted or topology changed? new shell HWNDs untouched? | | | |
+| Launcher actual chord/no duplicate instance; native Start usable | | | |
+| Recovery status/error, pending journal preserved if unresolved | | | |
+
+Do not mark 0.1.4 complete from compiler/unit/installer smoke alone. A fully green source CI does not establish real shell takeover, multi-display restoration, reserved hotkey registration or antivirus clearance.
+
 ## Test record (one report per build and OS)
 
 | Item | Result |

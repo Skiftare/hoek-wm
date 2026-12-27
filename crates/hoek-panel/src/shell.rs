@@ -331,9 +331,15 @@ pub fn run() -> Result<(), String> {
             let ready=MsgWaitForMultipleObjectsEx(count,handles,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             if ready==WAIT_FAILED{return Err(last());}
             if count!=0 && ready==WAIT_OBJECT_0 {
-                // Unexpected daemon death: release our AppBar immediately. The native
-                // journal owns taskbar/window recovery; do not modify those here.
-                return Ok(());
+                // The verified sibling daemon handle is signaled. Release our
+                // reservation and singleton before asking native recovery to
+                // acquire the old manager's singleton and check its journal.
+                // No recovery on ordinary WM_CLOSE, and no UI polling.
+                drop(panel);
+                drop(_window);
+                drop(renderer);
+                drop(_singleton);
+                return recover_taskbar_if_orphan();
             }
             let mut msg:MSG=zeroed();
             if PeekMessageW(&mut msg,null_mut(),0,0,PM_REMOVE)==0 {continue;}
@@ -473,6 +479,21 @@ fn deactivate() -> Result<(), String> {
         .with_file_name("hoek-session.exe");
     Command::new(&target).arg("--deactivate").spawn().map(|_|())
         .map_err(|e|format!("Cannot deactivate Hoek: {}: {}. If necessary use the Windows Start menu shortcut to deactivate.",target.display(),e))
+}
+/// One guarded same-install taskbar-only recovery, after the AppBar is gone.
+/// The native command owns the singleton/journal check and reports failures.
+fn recover_taskbar_if_orphan() -> Result<(), String> {
+    let target = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("hoek-session.exe");
+    Command::new(&target)
+        .arg("--recover-taskbar-if-orphan")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!(
+            "Hoek stopped because its controller closed. Could not launch native taskbar recovery: {}: {}. Use Hoek's Recover command if the native taskbar is missing.",
+            target.display(), e
+        ))
 }
 struct Panel {
     hwnd: HWND,

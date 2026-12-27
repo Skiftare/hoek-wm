@@ -128,12 +128,24 @@ impl Wallpaper {
     }
 }
 
+/// Select the native taskbar behavior only when replacement is explicitly enabled.
+/// Existing configurations without the setting retain standard Windows auto-hide.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarMode {
+    #[default]
+    AutoHide,
+    Hide,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DesktopConfig {
-    /// Request standard Windows taskbar auto-hide for an enabled bottom panel.
+    /// Opt in to native taskbar replacement for an enabled bottom panel.
     /// Session owner restores original native state when Hoek exits.
     pub replace_taskbar: bool,
+    /// Ignored until replace_taskbar is explicitly enabled.
+    pub taskbar_mode: TaskbarMode,
     /// Keep the original wallpaper unless a bundled asset is explicitly selected.
     pub wallpaper: Wallpaper,
 }
@@ -420,6 +432,7 @@ impl Config {
         }
         let key = match binding.action.as_str() {
             "terminal" => 0x0d,
+            "launcher" if modifier == 11 => 0x20,
             // A custom Mod profile has its own legacy navigation defaults.
             // Never silently substitute chords in that profile.
             "focus-left" if modifier == 11 => u32::from(b'H'),
@@ -443,7 +456,18 @@ impl Config {
         let mut map = default_bindings();
         // A pre-existing custom Mod profile continues to move all its ordinary
         // navigation bindings with Mod; stock uses independent Win arrows/digits.
-        if modifier != 11 { legacy_navigation(&mut map); }
+        if modifier != 11 {
+            legacy_navigation(&mut map);
+            map.insert("launcher".into(), "Mod+Space".into());
+        }
+        // A pre-existing custom chord may already use Win+D. Do not steal it
+        // or make a previously valid custom profile unloadable by changing a
+        // previously implicit launcher binding.
+        if modifier == 11 && !self.hotkeys.bindings.contains_key("launcher")
+            && self.hotkeys.bindings.values().any(|chord| parse_chord(chord, modifier).ok() == Some((8, u32::from(b'D'))))
+        {
+            map.insert("launcher".into(), "Mod+Space".into());
+        }
         for (action, chord) in &self.hotkeys.bindings {
             ensure(
                 map.contains_key(action),
@@ -496,31 +520,43 @@ fn legacy_navigation(m: &mut BTreeMap<String, String>) {
 }
 
 impl HotkeyConfig {
-    // Migrate only the complete exact previous stock table (either full or example).
-    // If even one binding differs, explicit user choices win; nothing is written.
+    // Migrate only complete exact prior stock tables (full or shipped sample).
+    // New schema markers let a copied new sample intentionally retain old
+    // values. No migration writes the user's file.
     fn migrate_legacy_navigation(&mut self, input: &str) {
         if self.modifier != "Win+Ctrl+Alt" { return; }
-        let mut full = default_bindings();
-        legacy_navigation(&mut full);
-        let mut sample = full.clone();
-        sample.retain(|name, _| {
-            (!name.starts_with("workspace-") && !name.starts_with("send-to-workspace-"))
-                || name == "workspace-1" || name == "send-to-workspace-1"
-        });
-        let mut early_full = full.clone();
+        let desktop = toml::from_str::<toml::Value>(input.trim_start_matches('\u{feff}')).ok();
+        let has_marker = |key: &str| desktop.as_ref()
+            .and_then(|v| v.get("desktop"))
+            .and_then(|d| d.get(key))
+            .is_some();
+
+        // All pre-0.1.4 defaults used Mod+Space (including older nav tables).
+        let mut previous = default_bindings();
+        previous.insert("launcher".into(), "Mod+Space".into());
+        let sample_of = |full: &BTreeMap<String, String>| {
+            let mut sample = full.clone();
+            sample.retain(|name, _| {
+                (!name.starts_with("workspace-") && !name.starts_with("send-to-workspace-"))
+                    || name == "workspace-1" || name == "send-to-workspace-1"
+            });
+            sample
+        };
+        let previous_sample = sample_of(&previous);
+        let mut legacy = previous.clone();
+        legacy_navigation(&mut legacy);
+        let legacy_sample = sample_of(&legacy);
+        let mut early_full = legacy.clone();
         early_full.remove("terminal");
-        let mut early_sample = sample.clone();
+        let mut early_sample = legacy_sample.clone();
         early_sample.remove("terminal");
-        if self.bindings == full || self.bindings == sample
-            || self.bindings == early_full || self.bindings == early_sample
-        {
-            // The new sample contains an explicit replace_taskbar key. A
-            // user reverting its stock-shaped navigation table intentionally
-            // must keep those values instead of migrating back again.
-            let new_schema = toml::from_str::<toml::Value>(input.trim_start_matches('\u{feff}'))
-                .ok()
-                .is_some_and(|v| v.get("desktop").and_then(|d| d.get("replace_taskbar")).is_some());
-            if new_schema { return; }
+
+        let old_navigation = !has_marker("replace_taskbar")
+            && (self.bindings == legacy || self.bindings == legacy_sample
+                || self.bindings == early_full || self.bindings == early_sample);
+        let old_launcher = !has_marker("taskbar_mode")
+            && (old_navigation || self.bindings == previous || self.bindings == previous_sample);
+        if old_navigation {
             for (direction, arrow) in [("left","Left"),("right","Right"),("up","Up"),("down","Down")] {
                 self.bindings.insert(format!("focus-{direction}"), format!("Win+{arrow}"));
             }
@@ -530,6 +566,9 @@ impl HotkeyConfig {
                     *binding = format!("Win+{n}");
                 }
             }
+        }
+        if old_launcher {
+            self.bindings.insert("launcher".into(), "Win+D".into());
         }
     }
 }
@@ -546,7 +585,7 @@ fn default_bindings() -> BTreeMap<String, String> {
         ("stack-left", "Mod+U"),
         ("stack-right", "Mod+I"),
         ("unstack", "Mod+O"),
-        ("launcher", "Mod+Space"),
+        ("launcher", "Win+D"),
         ("terminal", "Win+Enter"),
         ("grow", "Mod+Period"),
         ("shrink", "Mod+Comma"),

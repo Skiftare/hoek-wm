@@ -68,7 +68,7 @@ unsafe fn high_contrast()->bool{
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-enum Status{Inactive,Starting,Active{workspace:usize,managed:Option<usize>,fallback:u32,unavailable:u32},Other}
+enum Status{Inactive,Starting,Active{workspace:usize,managed:Option<usize>,fallback:u32,unavailable:u32,taskbar:usize},Other}
 fn same_file(a:&Path,b:&Path)->bool{
     let (Ok(a),Ok(b))=(fs::canonicalize(a),fs::canonicalize(b)) else{return false};
     match (a.to_str(),b.to_str()){
@@ -113,14 +113,24 @@ fn session_status(exe:&Path)->Status{
         let ws=GetPropW(h,wide("Hoek.ActiveWorkspace").as_ptr()) as usize;
         if !(1..=9).contains(&ws){return Status::Starting;}
         let windows=GetPropW(h,wide("Hoek.ManagedCount").as_ptr()) as usize;
-        let fallback=(GetPropW(h,wide("Hoek.HotkeyFallbackMask").as_ptr()) as usize & 0x3fff).count_ones();
-        let unavailable=(GetPropW(h,wide("Hoek.HotkeyUnavailableMask").as_ptr()) as usize & 0x3fff).count_ones();
-        Status::Active{workspace:ws,managed:windows.checked_sub(1),fallback,unavailable}
+        let fallback=(GetPropW(h,wide("Hoek.HotkeyFallbackMask").as_ptr()) as usize & 0x7fff).count_ones();
+        let unavailable=(GetPropW(h,wide("Hoek.HotkeyUnavailableMask").as_ptr()) as usize & 0x7fff).count_ones();
+        let taskbar=GetPropW(h,wide("Hoek.TaskbarMode").as_ptr()) as usize;
+        Status::Active{workspace:ws,managed:windows.checked_sub(1),fallback,unavailable,taskbar}
+    }
+}
+/// Controller-reported effective state, not the next session's preference.
+fn taskbar_label(mode:usize)->&'static str {
+    match mode {
+        1=>"Native taskbar unchanged",
+        2=>"Native taskbar auto-hidden (hover to reveal)",
+        3=>"Native taskbar hidden by Hoek",
+        _=>"Native taskbar state not reported",
     }
 }
 fn reported_hotkey_bit(action:&str)->Option<usize>{
     Some(match action{
-        "terminal"=>0,"focus-left"=>1,"focus-right"=>2,"focus-up"=>3,"focus-down"=>4,
+        "terminal"=>0,"focus-left"=>1,"focus-right"=>2,"focus-up"=>3,"focus-down"=>4,"launcher"=>14,
         _=>{
             let n=action.strip_prefix("workspace-")?.parse::<usize>().ok()?;
             if !(1..=9).contains(&n){return None;}
@@ -148,7 +158,13 @@ fn shortcut(mods:u32,key:u32)->String{
 fn guide(config:&hoek_config::Config,exe:&Path)->Result<String,String>{
     let bindings=config.bindings().map_err(|e|e.to_string())?;
     let controller=verified_controller(exe).ok().flatten();
-    let mut text=String::from("SHORTCUTS\r\nThe active session's registered chords are shown when reported. OS registration does not guarantee every key event is routed.\r\n\r\n");
+    let next_taskbar = if !config.desktop.replace_taskbar {"keep native taskbar"} else {
+        match config.desktop.taskbar_mode {
+            hoek_config::TaskbarMode::AutoHide => "auto-hide native taskbar",
+            hoek_config::TaskbarMode::Hide => "hide native taskbar while Hoek runs",
+        }
+    };
+    let mut text=format!("NEXT ACTIVATION\r\nConfigured taskbar: {next_taskbar}. The active status above is independent of this preference.\r\n\r\nSHORTCUTS\r\nThe active session's registered chords are shown when reported. OS registration does not guarantee every key event is routed.\r\n\r\n");
     let unavailable=controller.map_or(0,|h|unsafe{GetPropW(h,wide("Hoek.HotkeyUnavailableMask").as_ptr()) as usize});
     // Include actions which were enabled in the active session but disabled
     // in the just-edited config. Read properties only from the verified HWND.
@@ -346,7 +362,7 @@ unsafe fn layout(h:HWND){
             let ch=GetDlgItem(h,*id);if !ch.is_null(){MoveWindow(ch,gap+(item+gap)*i as i32,y,item,height.max(1),1);}
         }
     };
-    move_row(&[ID_STATUS],y,dip(42,dpi));y+=dip(46,dpi);
+    move_row(&[ID_STATUS],y,dip(60,dpi));y+=dip(64,dpi);
     move_row(&[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER],y,button);y+=button+gap;
     move_row(&[ID_SETTINGS,ID_CONFIG,ID_DOCS,ID_REFRESH],y,button);y+=button+gap;
     let update_h=dip(48,dpi);
@@ -407,8 +423,8 @@ unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState)
     let summary=match status{
         Status::Inactive=>format!("Hoek {}   ·   INACTIVE",env!("CARGO_PKG_VERSION")),
         Status::Starting=>"Hoek · STARTING / STOPPING".into(),
-        Status::Active{workspace,managed,fallback,unavailable}=>format!("Hoek {}   ·   ACTIVE   ·   Workspace {workspace}{}\r\n{fallback} navigation fallback(s) · {unavailable} unavailable",env!("CARGO_PKG_VERSION"),
-            managed.map_or(String::new(),|n|format!("   ·   {n} windows"))),
+        Status::Active{workspace,managed,fallback,unavailable,taskbar}=>format!("Hoek {}   ·   ACTIVE   ·   Workspace {workspace}{}\r\n{}\r\n{fallback} shortcut fallback(s) · {unavailable} unavailable",env!("CARGO_PKG_VERSION"),
+            managed.map_or(String::new(),|n|format!("   ·   {n} windows")),taskbar_label(taskbar)),
         Status::Other=>"Another or unverified Hoek controller is present. No session commands sent.".into(),
     };
     set_text(h,ID_STATUS,&summary);
@@ -474,7 +490,7 @@ pub fn run()->Result<(),String>{
         control(h,ID_CHECK,"BUTTON","Check signed updates",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         control(h,ID_INSTALL,"BUTTON","Install signed update…",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         let hotkeys=control(h,ID_GUIDE,"EDIT","",WS_TABSTOP|WS_BORDER|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32)?;
-        control(h,ID_HINT,"STATIC","Settings take effect on the next activation. Native taskbar remains available.",0)?;
+        control(h,ID_HINT,"STATIC","Settings take effect on the next activation. Deactivate restores the native taskbar; use Recover if a session was interrupted.",0)?;
         current_font=font(h);layout(h);
         let (mut valid,guide)=read_guide(explicit.as_deref(),&exe);
         SetWindowTextW(hotkeys,wide(guide).as_ptr());
@@ -597,8 +613,16 @@ mod tests{
     #[test]fn runtime_hotkey_properties(){
         assert_eq!(reported_hotkey_bit("terminal"),Some(0));
         assert_eq!(reported_hotkey_bit("workspace-9"),Some(13));
+        assert_eq!(reported_hotkey_bit("launcher"),Some(14));
         assert_eq!(reported_hotkey_bit("workspace-0"),None);
         assert_eq!(reported_hotkey_bit("quit"),None);
+    }
+    #[test]fn effective_taskbar_state_labels(){
+        assert_eq!(taskbar_label(0),"Native taskbar state not reported");
+        assert_eq!(taskbar_label(1),"Native taskbar unchanged");
+        assert_eq!(taskbar_label(2),"Native taskbar auto-hidden (hover to reveal)");
+        assert_eq!(taskbar_label(3),"Native taskbar hidden by Hoek");
+        assert_eq!(taskbar_label(42),"Native taskbar state not reported");
     }
     #[test]fn configured_chord_labels(){
         assert_eq!(shortcut(11,0x51),"Win+Ctrl+Alt+Q");

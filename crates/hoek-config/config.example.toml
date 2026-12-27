@@ -20,8 +20,10 @@ edge = "bottom"    # top | bottom (native taskbar replacement requires bottom).
 height_px = 38
 
 [desktop]
-replace_taskbar = false # Opt-in native auto-hide; requires enabled bottom Hoek panel.
-# Original native taskbar state is restored on orderly session exit; keyboard/edge access stays available.
+replace_taskbar = false # Explicit opt-in; requires enabled bottom Hoek panel.
+taskbar_mode = "auto_hide" # auto_hide | hide (fully hide native bar); ignored unless replace_taskbar=true.
+# Hoek-only mode: enabled=true, edge="bottom", replace_taskbar=true, taskbar_mode="hide".
+# Original taskbar state is restored on orderly session exit; recover if abnormal exit.
 # Keep existing desktop wallpaper unless explicitly selecting a bundled image.
 wallpaper = "keep" # keep | graphite | amber | monolith; bundled artwork, restore on session exit.
 
@@ -43,8 +45,8 @@ mod = "Win+Ctrl+Alt" # Alias used wherever a binding contains Mod.
 [hotkeys.bindings]
 # The following are built-ins, shown for illustration. Other defaults remain active.
 # Win+arrows and Win+1..9 can conflict with Windows Snap and pinned apps.
-# Check registration; H/J/K/L remain native. If unavailable, explicitly switch to
-# focus-left = "Mod+H" etc. and workspace-1 = "Mod+1" etc. in this table.
+# Check registration; stock mappings automatically try Mod+H/J/K/L or Mod+1..9 on OS error 1409.
+# H/J/K/L with Win alone remain native; explicit custom overrides are respected.
 # For a different Mod profile old Mod+H/J/K/L and Mod+1..9 defaults remain available; explicit bindings override.
 focus-left = "Win+Left"
 focus-down = "Win+Down"
@@ -60,7 +62,7 @@ unstack = "Mod+O"
 grow = "Mod+Period"
 shrink = "Mod+Comma"
 toggle-float = "Mod+F"
-launcher = "Mod+Space"
+launcher = "Win+D" # Windows Show desktop may reserve this; on 1409, stock fallback is Mod+Space.
 terminal = "Win+Enter" # Independent of Mod; use "Mod+Enter" if Windows reserves Win+Enter.
 quit = "Mod+Q"      # Required safe exit.
 workspace-1 = "Win+1"           # Win+1..9 select workspace

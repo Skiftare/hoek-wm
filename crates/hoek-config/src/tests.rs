@@ -32,13 +32,14 @@ fn triple_modifier_defaults_are_distinct_and_avoid_office_key() {
     );
     assert!(b
         .iter()
-        .filter(|b| b.action != "terminal" && !b.action.starts_with("focus-") && !b.action.starts_with("workspace-"))
+        .filter(|b| b.action != "terminal" && b.action != "launcher" && !b.action.starts_with("focus-") && !b.action.starts_with("workspace-"))
         .all(|b| b.modifiers == 11));
     for (direction, vk) in [("left",0x25),("up",0x26),("right",0x27),("down",0x28)] {
         assert!(b.contains(&Binding { action: format!("focus-{direction}"), modifiers: 8, vk }));
     }
     for n in 1..=9 { assert!(b.contains(&Binding { action: format!("workspace-{n}"), modifiers: 8, vk: u32::from(b'0')+n })); }
     assert!(!b.iter().any(|b| b.modifiers == 8 && [b'H',b'J',b'K',b'L'].iter().any(|k| u32::from(*k) == b.vk)));
+    assert!(b.contains(&Binding { action: "launcher".into(), modifiers: 8, vk: b'D'.into() }));
     assert!(b.contains(&Binding {
         action: "terminal".into(),
         modifiers: 8,
@@ -287,6 +288,7 @@ fn desktop_changes_are_opt_in_and_only_bundled_wallpapers_are_valid() {
     assert!(!c.panel.enabled);
     assert_eq!(c.panel.edge, Edge::Bottom);
     assert!(!c.desktop.replace_taskbar);
+    assert_eq!(c.desktop.taskbar_mode, TaskbarMode::AutoHide);
     assert_eq!(c.desktop.wallpaper, Wallpaper::Keep);
     assert_eq!(c.desktop.wallpaper.asset_name(), None);
     for (name, wallpaper, asset) in [
@@ -328,12 +330,22 @@ fn taskbar_replacement_requires_explicit_enabled_bottom_panel() {
         "[desktop]\nreplace_taskbar=true\n[panel]\nenabled=false\nedge='bottom'",
         "[desktop]\nreplace_taskbar=true\n[panel]\nenabled=true\nedge='top'",
         "[desktop]\nreplace_taskbar='true'",
+        "[desktop]\ntaskbar_mode='hidden'",
+        "[desktop]\ntaskbar_mode='disable_explorer'",
+        "[desktop]\ntaskbar_mode=true",
+        "[desktop]\nreplace_taskbar=true\ntaskbar_mode='hide'\n[panel]\nenabled=true\nedge='top'",
     ] {
         assert!(Config::from_toml(s).is_err(), "{s}");
     }
     let c = Config::from_toml("[desktop]\nreplace_taskbar=true\n[panel]\nenabled=true").unwrap();
     assert!(c.desktop.replace_taskbar);
+    assert_eq!(c.desktop.taskbar_mode, TaskbarMode::AutoHide);
     assert_eq!(c.panel.edge, Edge::Bottom);
+    let hiding = Config::from_toml("[desktop]\nreplace_taskbar=true\ntaskbar_mode='hide'\n[panel]\nenabled=true").unwrap();
+    assert_eq!(hiding.desktop.taskbar_mode, TaskbarMode::Hide);
+    // A selected but disabled mode is harmless until user explicitly opts in.
+    let inactive = Config::from_toml("[desktop]\ntaskbar_mode='hide'").unwrap();
+    assert!(!inactive.desktop.replace_taskbar);
     let explicit_top = Config::from_toml("[panel]\nenabled=true\nedge='top'").unwrap();
     assert_eq!(explicit_top.panel.edge, Edge::Top);
 }
@@ -345,9 +357,10 @@ fn only_complete_old_stock_binding_profile_migrates() {
         .replace("focus-right = \"Win+Right\"", "focus-right = \"Mod+L\"")
         .replace("focus-up = \"Win+Up\"", "focus-up = \"Mod+K\"")
         .replace("focus-down = \"Win+Down\"", "focus-down = \"Mod+J\"")
-        .replace("workspace-1 = \"Win+1\"", "workspace-1 = \"Mod+1\"");
+        .replace("workspace-1 = \"Win+1\"", "workspace-1 = \"Mod+1\"")
+        .replace("launcher = \"Win+D\"", "launcher = \"Mod+Space\"");
     // A prior generated file lacked the new desktop key entirely.
-    let old_without_new_key = old.lines().filter(|l| !l.starts_with("replace_taskbar =")).collect::<Vec<_>>().join("\n");
+    let old_without_new_key = old.lines().filter(|l| !l.starts_with("replace_taskbar =") && !l.starts_with("taskbar_mode =")).collect::<Vec<_>>().join("\n");
     let c = Config::from_toml(&old_without_new_key).unwrap();
     assert_eq!(c.bindings().unwrap(), Config::default().bindings().unwrap());
     // Explicitly reverting the new sample is a deliberate user customization.
@@ -367,7 +380,7 @@ fn fallback_only_for_exact_stock_windows_shortcuts() {
     let c=Config::default();
     let b=c.bindings().unwrap();
     let lookup = |name:&str| b.iter().find(|b| b.action==name).unwrap();
-    for (name,key) in [("focus-left",u32::from(b'H')),("focus-right",u32::from(b'L')),("focus-up",u32::from(b'K')),("focus-down",u32::from(b'J')),("terminal",0x0d),("workspace-1",u32::from(b'1')),("workspace-9",u32::from(b'9'))] {
+    for (name,key) in [("focus-left",u32::from(b'H')),("focus-right",u32::from(b'L')),("focus-up",u32::from(b'K')),("focus-down",u32::from(b'J')),("terminal",0x0d),("launcher",0x20),("workspace-1",u32::from(b'1')),("workspace-9",u32::from(b'9'))] {
         assert_eq!(c.fallback_binding(lookup(name)),Some(Binding{action:name.into(),modifiers:11,vk:key}));
     }
     assert!(c.fallback_binding(lookup("move-left")).is_none());
@@ -379,4 +392,30 @@ fn fallback_only_for_exact_stock_windows_shortcuts() {
     let alt=Config::from_toml("[hotkeys]\nmod='Win'").unwrap();
     let b=alt.bindings().unwrap();
     assert!(alt.fallback_binding(b.iter().find(|b|b.action=="terminal").unwrap()).is_none());
+}
+
+#[test]
+fn launcher_new_stock_migrates_prior_sample_only_and_preserves_custom_chords() {
+    let source = include_str!("../config.example.toml");
+    let old = source.lines().filter(|l| !l.starts_with("taskbar_mode =")).collect::<Vec<_>>().join("\n")
+        .replace(r#"launcher = "Win+D""#, r#"launcher = "Mod+Space""#);
+    let expected = Config::default().bindings().unwrap();
+    assert_eq!(Config::from_toml(&old).unwrap().bindings().unwrap(), expected);
+    let launcher_key = |c: &Config| c.bindings().unwrap().into_iter()
+        .find(|b| b.action == "launcher").map(|b| (b.modifiers, b.vk));
+    let customized = old.replace(r#"grow = "Mod+Period""#, r#"grow = "Mod+F10""#);
+    assert_eq!(launcher_key(&Config::from_toml(&customized).unwrap()), Some((11,0x20)));
+    let intentional = source.replace(r#"launcher = "Win+D""#, r#"launcher = "Mod+Space""#);
+    assert_eq!(launcher_key(&Config::from_toml(&intentional).unwrap()), Some((11,0x20)));
+    let partial = Config::from_toml("[hotkeys.bindings]\nlauncher='Mod+Space'").unwrap();
+    assert_eq!(launcher_key(&partial), Some((11,0x20)));
+    let custom_mod = Config::from_toml("[hotkeys]\nmod='Ctrl+Alt'").unwrap();
+    assert_eq!(launcher_key(&custom_mod), Some((3,0x20)));
+    let other_action_claims_new_chord = Config::from_toml("[hotkeys.bindings]\ngrow='Win+d'").unwrap();
+    assert_eq!(launcher_key(&other_action_claims_new_chord), Some((11,0x20)));
+    let custom_launcher = Config::from_toml("[hotkeys.bindings]\nlauncher='Win+Shift+D'").unwrap();
+    let binding = custom_launcher.bindings().unwrap().into_iter().find(|b| b.action == "launcher").unwrap();
+    assert_eq!((binding.modifiers, binding.vk), (12, u32::from(b'D')));
+    assert!(custom_launcher.fallback_binding(&binding).is_none());
+    assert_eq!(launcher_key(&Config::from_toml("[hotkeys.bindings]\nlauncher=''").unwrap()), None);
 }

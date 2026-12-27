@@ -3,7 +3,7 @@
 //! TOML syntax/trivia are retained by toml_edit rather than reserialization.
 //! External editors that ignore locks can still race a filesystem rename,
 //! so recheck the file immediately before atomic replacement.
-use crate::{default_path, Config, ConfigError, Edge, Wallpaper};
+use crate::{default_path, Config, ConfigError, Edge, TaskbarMode, Wallpaper};
 use std::io::{self, Read, Write};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ pub struct DesktopSettings {
     pub panel_enabled: bool,
     pub panel_edge: Edge,
     pub replace_taskbar: bool,
+    pub taskbar_mode: TaskbarMode,
     pub wallpaper: Wallpaper,
 }
 
@@ -26,6 +27,7 @@ impl From<&Config> for DesktopSettings {
             panel_enabled: c.panel.enabled,
             panel_edge: c.panel.edge,
             replace_taskbar: c.desktop.replace_taskbar,
+            taskbar_mode: c.desktop.taskbar_mode,
             wallpaper: c.desktop.wallpaper,
         }
     }
@@ -132,6 +134,7 @@ impl SettingsEditor {
         desired.panel.enabled = settings.panel_enabled;
         desired.panel.edge = settings.panel_edge;
         desired.desktop.replace_taskbar = settings.replace_taskbar;
+        desired.desktop.taskbar_mode = settings.taskbar_mode;
         desired.desktop.wallpaper = settings.wallpaper;
         desired.validate()?;
 
@@ -153,6 +156,12 @@ impl SettingsEditor {
         if previous.replace_taskbar != settings.replace_taskbar {
             set_value(&mut doc, &["desktop"], "replace_taskbar", settings.replace_taskbar.into())?;
         }
+        if previous.taskbar_mode != settings.taskbar_mode {
+            set_value(&mut doc, &["desktop"], "taskbar_mode", match settings.taskbar_mode {
+                TaskbarMode::AutoHide => "auto_hide",
+                TaskbarMode::Hide => "hide",
+            }.into())?;
+        }
         if previous.wallpaper != settings.wallpaper {
             set_value(&mut doc, &["desktop"], "wallpaper", match settings.wallpaper {
                 Wallpaper::Keep => "keep",
@@ -162,10 +171,9 @@ impl SettingsEditor {
             }.into())?;
         }
 
-        // Adding the new replace_taskbar field to a very old exact stock
-        // config would suppress its implicit navigation migration. Preserve
-        // effective bindings if and only if that specific migration caused
-        // the difference, by materializing only the exact old stock values.
+        // Adding a schema marker to a very old exact stock config can
+        // suppress implicit navigation/launcher migration. Preserve effective
+        // bindings by materializing only the demonstrated migrated values.
         let mut text = formatted(&doc, had_bom);
         let mut updated = Config::from_toml(&text)?;
         if updated.hotkeys != desired.hotkeys {
@@ -190,7 +198,9 @@ impl SettingsEditor {
                     *name == format!("workspace-{n}") && old.is_some_and(|s| *s == format!("Mod+{n}"))
                         && *value == format!("Win+{n}")
                 });
-                if !is_migrated_focus && !is_migrated_workspace {
+                let is_migrated_launcher = name == "launcher"
+                    && old.is_some_and(|s| s == "Mod+Space") && value == "Win+D";
+                if !is_migrated_focus && !is_migrated_workspace && !is_migrated_launcher {
                     return Err(error("Settings Apply would change an unrelated hotkey; edit manually"));
                 }
                 set_value(&mut doc, &["hotkeys","bindings"], name, value.as_str().into())?;
@@ -280,6 +290,7 @@ mod tests {
         settings.panel_enabled = true;
         settings.panel_edge = Edge::Bottom;
         settings.replace_taskbar = true;
+        settings.taskbar_mode = TaskbarMode::Hide;
         settings.wallpaper = Wallpaper::Monolith;
         e.apply(settings).unwrap();
         let result=fs::read_to_string(&p).unwrap();
@@ -338,7 +349,8 @@ mod tests {
     #[test]
     fn applying_taskbar_setting_preserves_effective_migrated_hotkeys() {
         let old=include_str!("../config.example.toml")
-            .lines().filter(|l| !l.starts_with("replace_taskbar =")).collect::<Vec<_>>().join("\n")
+            .lines().filter(|l| !l.starts_with("replace_taskbar =") && !l.starts_with("taskbar_mode =")).collect::<Vec<_>>().join("\n")
+            .replace(r#"launcher = "Win+D""#, r#"launcher = "Mod+Space""#)
             .replace(r#"focus-left = "Win+Left""#, r#"focus-left = "Mod+H""#)
             .replace(r#"focus-right = "Win+Right""#, r#"focus-right = "Mod+L""#)
             .replace(r#"focus-up = "Win+Up""#, r#"focus-up = "Mod+K""#)
@@ -351,6 +363,7 @@ mod tests {
         let mut settings=e.settings();
         settings.panel_enabled=true;
         settings.replace_taskbar=true;
+        settings.taskbar_mode=TaskbarMode::Hide;
         e.apply(settings).unwrap();
         let updated=Config::from_toml(&fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(updated.bindings().unwrap(),previous.bindings().unwrap());
@@ -368,5 +381,45 @@ mod tests {
         let result=fs::read_to_string(&p).unwrap();
         assert!(result.starts_with('\u{feff}')&&result.contains("# inline"));
         assert_eq!(Config::from_toml(&result).unwrap().panel.height_px,45);
+    }
+}
+
+#[cfg(test)]
+mod taskbar_mode_tests {
+    use super::*;
+    #[test]
+    fn edit_taskbar_mode_preserves_existing_comment_and_cancel_is_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let text = "[panel]\nenabled=true\nedge='bottom'\n[desktop]\nreplace_taskbar=true\ntaskbar_mode = 'auto_hide' # mode preference\n";
+        fs::write(&p, text).unwrap();
+        let mut editor = SettingsEditor::open(Some(&p)).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), text);
+        let mut value = editor.settings();
+        value.taskbar_mode = TaskbarMode::Hide;
+        editor.apply(value).unwrap();
+        let written = fs::read_to_string(&p).unwrap();
+        assert!(written.contains("# mode preference"));
+        assert_eq!(Config::from_toml(&written).unwrap().desktop.taskbar_mode, TaskbarMode::Hide);
+    }
+
+    #[test]
+    fn new_marker_preserves_prior_stock_launcher_migration() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let source = include_str!("../config.example.toml")
+            .lines().filter(|l| !l.starts_with("taskbar_mode =")).collect::<Vec<_>>().join("\n")
+            .replace(r#"launcher = "Win+D""#, r#"launcher = "Mod+Space""#);
+        fs::write(&p, source).unwrap();
+        let mut editor = SettingsEditor::open(Some(&p)).unwrap();
+        let bindings = editor.config.bindings().unwrap();
+        assert_eq!(bindings, Config::default().bindings().unwrap());
+        let mut value = editor.settings();
+        value.panel_enabled = true;
+        value.replace_taskbar = true;
+        value.taskbar_mode = TaskbarMode::Hide;
+        editor.apply(value).unwrap();
+        assert_eq!(editor.config.bindings().unwrap(), bindings);
+        assert!(fs::read_to_string(&p).unwrap().contains(r#"launcher = "Win+D""#));
     }
 }

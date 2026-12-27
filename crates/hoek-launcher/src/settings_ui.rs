@@ -1,7 +1,7 @@
 //! Native modal desktop settings. All mutations go through the shared
 //! SettingsEditor transaction only after an explicit Apply button press.
 use super::*;
-use hoek_config::{DesktopSettings, Edge, SettingsEditor, Wallpaper};
+use hoek_config::{DesktopSettings, Edge, SettingsEditor, TaskbarMode, Wallpaper};
 
 const SETTINGS_CLASS:&str="HoekDesktopSettingsWindow";
 const S_ACTION:u32=WM_APP+62;
@@ -15,6 +15,7 @@ const S_WALL:i32=307;
 const S_INFO:i32=308;
 const S_APPLY:i32=309;
 const S_CANCEL:i32=310;
+const S_MODE:i32=311;
 
 unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
     let edge=match SendMessageW(GetDlgItem(h,S_EDGE),CB_GETCURSEL,0,0){
@@ -26,10 +27,13 @@ unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
     };
     let panel_enabled=SendMessageW(GetDlgItem(h,S_PANEL),BM_GETCHECK,0,0)==1;
     let replace_taskbar=SendMessageW(GetDlgItem(h,S_REPLACE),BM_GETCHECK,0,0)==1;
+    let taskbar_mode=match SendMessageW(GetDlgItem(h,S_MODE),CB_GETCURSEL,0,0){
+        0=>TaskbarMode::AutoHide,1=>TaskbarMode::Hide,_=>return Err("Select native taskbar behavior.".into()),
+    };
     if replace_taskbar && (!panel_enabled || edge!=Edge::Bottom){
         return Err("Taskbar replacement requires an enabled bottom panel. Uncheck replacement or select Bottom and enable panel.".into());
     }
-    Ok(DesktopSettings{panel_enabled,panel_edge:edge,replace_taskbar,wallpaper})
+    Ok(DesktopSettings{panel_enabled,panel_edge:edge,replace_taskbar,taskbar_mode,wallpaper})
 }
 unsafe fn add_combo(h:HWND,id:i32,items:&[&str],selected:usize)->Result<(),String>{
     let combo=GetDlgItem(h,id);
@@ -52,7 +56,11 @@ unsafe fn layout(h:HWND){
     pos(S_PANEL,g,y,w,line);y+=line+g/2;
     pos(S_EDGE_LABEL,g,y,w,line);y+=line;
     pos(S_EDGE,g,y,w,dip(132,dpi));y+=line+g/2;
-    pos(S_REPLACE,g,y,w,line);y+=line+g/2;
+    // Replacement is an explicit opt-in, separate from the selected behavior.
+    let mode_left=(w*43/100).max(dip(120,dpi)).min((w-g).max(1));
+    pos(S_REPLACE,g,y,mode_left-g/2,line);
+    pos(S_MODE,g+mode_left,y,w-mode_left,dip(132,dpi));
+    y+=line+g/2;
     pos(S_WALL_LABEL,g,y,w,line);y+=line;
     pos(S_WALL,g,y,w,dip(168,dpi));y+=line+g;
     let btn=dip(34,dpi);
@@ -69,7 +77,7 @@ unsafe fn scale_font(h:HWND)->Font{
         CreateFontIndirectW(&metrics.lfMessageFont)
     }else{null_mut()};
     let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
-    for id in S_TITLE..=S_CANCEL{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    for id in S_TITLE..=S_MODE{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
     Font(f)
 }
 unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -139,21 +147,24 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         let panel=control(h,S_PANEL,"BUTTON","Enable Hoek panel",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
         control(h,S_EDGE_LABEL,"STATIC","Panel position",0)?;
         control(h,S_EDGE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
-        let replace=control(h,S_REPLACE,"BUTTON","Temporarily auto-hide native Windows taskbar",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
+        let replace=control(h,S_REPLACE,"BUTTON","Replace Windows taskbar",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
+        control(h,S_MODE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         control(h,S_WALL_LABEL,"STATIC","Bundled wallpaper (original restored on deactivation)",0)?;
         control(h,S_WALL,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
-        control(h,S_INFO,"STATIC","Changes are saved only with Apply. Deactivate and activate to use the new settings. Windows taskbar remains available on hover.",0)?;
+        control(h,S_INFO,"STATIC","Apply saves; deactivate and activate to use changes. Replacement requires an enabled bottom panel. Auto-hide leaves hover access; Hide restores the native bar on exit. Unsupported replacement stays native.",0)?;
         control(h,S_APPLY,"BUTTON","Apply",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         control(h,S_CANCEL,"BUTTON","Cancel",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         SendMessageW(panel,BM_SETCHECK,settings.panel_enabled as usize,0);
         SendMessageW(replace,BM_SETCHECK,settings.replace_taskbar as usize,0);
+        let mode=match settings.taskbar_mode {TaskbarMode::AutoHide=>0,TaskbarMode::Hide=>1};
+        add_combo(h,S_MODE,&["Auto-hide (reveal on hover)","Hide while Hoek runs"],mode)?;
         add_combo(h,S_EDGE,&["Bottom","Top"],if settings.panel_edge==Edge::Bottom{0}else{1})?;
         let wallpaper=match settings.wallpaper{Wallpaper::Keep=>0,Wallpaper::Graphite=>1,Wallpaper::Amber=>2,Wallpaper::Monolith=>3};
         add_combo(h,S_WALL,&["Keep current wallpaper","Graphite","Amber","Monolith"],wallpaper)?;
         current_font=scale_font(h);layout(h);
         EnableWindow(owner,0);let _reenable=Owner(owner);
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);SetFocus(panel);
-        let order=[S_PANEL,S_EDGE,S_REPLACE,S_WALL,S_APPLY,S_CANCEL];
+        let order=[S_PANEL,S_EDGE,S_REPLACE,S_MODE,S_WALL,S_APPLY,S_CANCEL];
         let mut msg:MSG=std::mem::zeroed();
         while IsWindow(h)!=0{
             let next=GetMessageW(&mut msg,null_mut(),0,0);
@@ -161,7 +172,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
             if next==0{PostQuitMessage(msg.wParam as i32);return Ok(false);}
             let key=if msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
             let focus=GetFocus();let id=GetDlgCtrlID(focus);
-            let dropped=matches!(id,S_EDGE|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
+            let dropped=matches!(id,S_EDGE|S_MODE|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
             if key==VK_ESCAPE&&!dropped{return Ok(false);}
             if key==VK_TAB&&!dropped{
                 let idx=order.iter().position(|&i|i==id).unwrap_or(0);
