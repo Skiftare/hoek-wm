@@ -234,6 +234,9 @@ impl Drop for Controller {
         unsafe {
             if !self.handle.is_null() {
                 RemovePropW(self.handle, os::wide("Hoek.ActiveWorkspace").as_ptr());
+                for prop in ["Hoek.FocusedWindow","Hoek.ManagedCount","Hoek.WorkspaceCount"] {
+                    RemovePropW(self.handle,os::wide(prop).as_ptr());
+                }
                 DestroyWindow(self.handle);
             }
             if !self.mutex.is_null() {
@@ -259,6 +262,31 @@ fn publish(h: HWND, msg: u32, last: &mut u8, n: u8) {
             *last = n;
         }
     }
+}
+fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (usize,usize,u8),mgr:&Manager){
+    publish(h,ws,previous_ws,mgr.workspace());
+    let (focused,count)=mgr.status();let workspaces=mgr.workspace_count();
+    let next=(focused,count,workspaces);if *previous==next{return}
+    unsafe{
+        let focus_key=os::wide("Hoek.FocusedWindow");
+        let ok=if focused==0{RemovePropW(h,focus_key.as_ptr());true}else{SetPropW(h,focus_key.as_ptr(),focused as HANDLE)!=0};
+        let count_ok=SetPropW(h,os::wide("Hoek.ManagedCount").as_ptr(),(count+1) as HANDLE)!=0;
+        let ws_ok=SetPropW(h,os::wide("Hoek.WorkspaceCount").as_ptr(),workspaces as usize as HANDLE)!=0;
+        if ok && count_ok && ws_ok{
+            *previous=next;if status!=0{PostMessageW(HWND_BROADCAST,status,0,0);}
+        }
+    }
+}
+/// A successful spawn is not proof of a functioning panel. Before changing
+/// native taskbar settings, wait briefly for a genuine Hoek panel HWND.
+fn wait_panel()->Result<(),String>{
+    let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+    while std::time::Instant::now()<until {
+        let h=unsafe{FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null())};
+        if !h.is_null() && os::exe_name(os::pid(h as usize)).eq_ignore_ascii_case("hoek-panel.exe"){return Ok(())}
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err("Hoek panel did not start; Windows taskbar was left unchanged".into())
 }
 struct OwnedPanel(std::process::Child);
 impl Drop for OwnedPanel {
@@ -344,48 +372,58 @@ fn close_component(class: &str, expected: &[&str], msg: u32, timeout: u32) -> Re
         Ok(())
     }
 }
-fn quit_existing() -> Result<(), String> {
-    // All exit paths attempted even if the manager is missing or fails; callers
-    // receive a useful failure instead of silently declaring successful restoration.
-    let mut errors = Vec::new();
-    for result in [
-        close_component(
-            "HoekControllerWindow",
-            &["hoek-wm.exe", "hoek-session.exe"],
-            QUIT,
-            7500,
-        ),
-        close_component("HoekPanelWindow", &["hoek-panel.exe"], WM_CLOSE, 2000),
-        close_component("HoekLauncherWindow", &["hoek-launcher.exe"], WM_CLOSE, 2000),
-    ] {
-        if let Err(e) = result {
-            errors.push(e);
-        }
-    }
-    if errors.is_empty() {
-        // Serialize stale wallpaper recovery against a new session. This is the
-        // existing session singleton, not a second background service.
-        unsafe {
-            let lock=CreateMutexW(null(),0,os::wide("Local\\Hoek.WindowManager.v1").as_ptr());
-            if lock.is_null() {return Err("Could not verify session lock during wallpaper recovery".into())}
-            if GetLastError()==ERROR_ALREADY_EXISTS {
-                CloseHandle(lock);
-                return Err("A Hoek session is still active; wallpaper recovery postponed".into())
+/// Explicit, no-force recovery while no manager owns the session. Journal
+/// modules enforce their own file locks too. Each independent recovery is
+/// attempted even if another fails.
+fn recover_inactive()->Result<(),String>{
+    unsafe{
+        let lock=CreateMutexW(null(),0,os::wide("Local\\Hoek.WindowManager.v1").as_ptr());
+        let err=GetLastError();
+        if lock.is_null(){return Err("Could not verify session lock during recovery".into())}
+        if err==ERROR_ALREADY_EXISTS{CloseHandle(lock);return Err("A Hoek session is still active; recovery postponed".into())}
+        let mut errors=Vec::new();
+        // Recovery geometry uses the same physical per-monitor DPI coordinates.
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)==0{SetProcessDPIAware();}
+        match crate::recovery::emergency_restore(){
+            Ok(report)=>{
+                println!("Window recovery: restored {}, released {}, stale {}, pending {}",report.restored,report.released,report.stale,report.pending);
+                if report.pending!=0{errors.push(format!("{} window records remain pending",report.pending));}
             }
-            let result=crate::wallpaper::recover_pending();
-            CloseHandle(lock);
-            result?;
+            Err(e)=>errors.push(format!("Window recovery: {e}")),
         }
-        Ok(())
-    } else {
-        Err(format!("Deactivation incomplete:\n{}", errors.join("\n")))
+        if let Err(e)=crate::taskbar::recover_pending(){errors.push(format!("Taskbar recovery: {e}"));}
+        if let Err(e)=crate::wallpaper::recover_pending(){errors.push(format!("Wallpaper recovery: {e}"));}
+        CloseHandle(lock);
+        if errors.is_empty(){Ok(())}else{Err(errors.join("\n"))}
     }
+}
+fn quit_existing()->Result<(),String>{
+    let mut errors=Vec::new();
+    for result in [
+        close_component("HoekControllerWindow",&["hoek-wm.exe","hoek-session.exe"],QUIT,7500),
+        close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,2000),
+        close_component("HoekLauncherWindow",&["hoek-launcher.exe"],WM_CLOSE,2000),
+    ] {if let Err(e)=result{errors.push(e);}}
+    // Even if window restoration failed, restore taskbar/wallpaper independently
+    // after proving the singleton is no longer alive.
+    if let Err(e)=recover_inactive(){errors.push(e);}
+    if errors.is_empty(){Ok(())}else{Err(format!("Deactivation incomplete:\n{}",errors.join("\n")))}
+}
+fn show_hotkey_conflicts(failures:Vec<String>){
+    if failures.is_empty(){return}
+    let text=format!("Some Hoek shortcuts are unavailable or reserved by Windows:\n{}\n\nNative Windows behavior is preserved for unavailable shortcuts. Edit Hoek config and run hoek-wm.exe --check-hotkeys to test alternatives.",failures.join("\n"));
+    let _=std::thread::Builder::new().name("hoek-hotkey-diagnostic".into()).spawn(move||unsafe{
+        MessageBoxW(null_mut(),os::wide(&text).as_ptr(),os::wide("Hoek — hotkeys").as_ptr(),MB_OK|MB_ICONWARNING);
+    });
 }
 fn check_hotkeys(bindings: &[hoek_config::Binding]) -> Result<(), String> {
     println!("Probe of OS-global registrations; run while Hoek is inactive. This cannot detect app-local shortcuts such as AltGr/IDE bindings.");
     let mut failures = 0;
     for (i, b) in bindings.iter().enumerate() {
         let id = i as i32 + 1;
+        if crate::hotkeys::protected(b.modifiers,b.vk){
+            failures+=1;println!("PROTECTED {:<23} modifiers={:#x} vk={:#x}: native Windows security shortcut",b.action,b.modifiers,b.vk);continue;
+        }
         unsafe {
             if RegisterHotKey(null_mut(), id, b.modifiers | MOD_NOREPEAT, b.vk) == 0 {
                 failures += 1;
@@ -417,12 +455,13 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let mut probing = false;
     while let Some(a) = args.next() {
         if a == "--help" || a == "-h" {
-            println!("Hoek [--config FILE] [--check-hotkeys] | --deactivate (alias --quit)\nRestore managed windows and stop Hoek.");
+            println!("Hoek [--config FILE] [--check-hotkeys] | --deactivate (alias --quit) | --recover\nRecovery requires no active Hoek session.");
             return Ok(());
         }
         if a == "--quit" || a == "--deactivate" {
             return quit_existing();
         }
+        if a=="--recover"{return recover_inactive();}
         if a == "--check-hotkeys" {
             probing = true;
             continue;
@@ -453,8 +492,13 @@ pub fn run(with_panel: bool) -> Result<(), String> {
         };
     };
     let mut keys = HashMap::new();
+    let mut conflicts=Vec::new();
     for (i, b) in bindings.iter().enumerate() {
         let id = i as i32 + 1;
+        if crate::hotkeys::protected(b.modifiers,b.vk){
+            if b.action=="quit"{return Err("Quit hotkey must not use a protected Windows shortcut".into())}
+            conflicts.push(format!("{}: protected Windows security shortcut",b.action));continue;
+        }
         if unsafe { RegisterHotKey(control.handle, id, b.modifiers | MOD_NOREPEAT, b.vk) } == 0 {
             let why = std::io::Error::last_os_error();
             if b.action == "quit" {
@@ -463,9 +507,8 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                 ));
             }
             eprintln!("hoek-wm: hotkey '{}' unavailable: {why}", b.action);
-            if b.action == "terminal" {
-                crate::terminal::registration_failed(&why.to_string());
-            }
+            conflicts.push(format!("{} (modifiers={:#x}, key={:#x}): {why}",b.action,b.modifiers,b.vk));
+            if !with_panel && b.action=="terminal"{crate::terminal::registration_failed(&why.to_string());}
         } else {
             control.keys.push(id);
             keys.insert(id, b.action.clone());
@@ -474,21 +517,24 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     if !keys.values().any(|a| a == "quit") {
         return Err("a registered quit hotkey is required".into());
     }
+    if with_panel{show_hotkey_conflicts(conflicts);}
+    let journal=crate::recovery::NativeJournal::open()?;
+    if journal.has_pending(){return Err("Hoek found pending window recovery. Run hoek-wm.exe --recover before starting another session. No windows were changed.".into())}
     control.listen()?;
-    let mut wallpaper=crate::wallpaper::SessionWallpaper::start(if with_panel {cfg.desktop.wallpaper.asset_name()} else {None})?;
-    let panel_enabled = with_panel && cfg.panel.enabled;
-    let mut mgr = Manager::new(cfg, path.clone());
-    let ws = unsafe { RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr()) };
-    let mut published = 0;
-    let mut timer = false;
-    let mut ack_armed = false;
-    mgr.reconcile(true, true, None);
-    let owned_panel = if panel_enabled {
-        launch_panel(path.as_deref())?
-    } else {
-        None
-    };
-    publish(control.handle, ws, &mut published, mgr.workspace());
+    let panel_enabled=with_panel && cfg.panel.enabled;
+    let replace_taskbar=panel_enabled && cfg.desktop.replace_taskbar;
+    let mut wallpaper=crate::wallpaper::SessionWallpaper::start(if with_panel{cfg.desktop.wallpaper.asset_name()}else{None})?;
+    let owned_panel=if panel_enabled{launch_panel(path.as_deref())?}else{None};
+    if replace_taskbar{wait_panel()?;}
+    let mut taskbar=crate::taskbar::SessionTaskbar::start(replace_taskbar)?;
+    let mut mgr=Manager::new(cfg,path.clone(),journal);
+    let ws=unsafe{RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr())};
+    let status=unsafe{RegisterWindowMessageW(os::wide("Hoek.StatusChanged.v1").as_ptr())};
+    let mut published=0;
+    let mut previous_status=(usize::MAX,usize::MAX,0);
+    let mut timer=false;let mut ack_armed=false;
+    mgr.reconcile(true,true,None);
+    publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
     unsafe {
         let mut msg: MSG = zeroed();
         loop {
@@ -514,7 +560,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                             break;
                         }
                         mgr.action(action);
-                        publish(control.handle, ws, &mut published, mgr.workspace());
+                        publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
                     continue;
                 }
@@ -523,7 +569,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                     ack_armed = false;
                     if DRAGGING.load(Ordering::Acquire) == 0 {
                         mgr.reconcile(false, false, None);
-                        publish(control.handle, ws, &mut published, mgr.workspace());
+                        publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
                     continue;
                 }
@@ -548,7 +594,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                             flags & FOCUS != 0,
                             (drag != 0).then_some(drag),
                         );
-                        publish(control.handle, ws, &mut published, mgr.workspace());
+                        publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
                     continue;
                 }
@@ -565,11 +611,14 @@ pub fn run(with_panel: bool) -> Result<(), String> {
         close_component("HoekPanelWindow", &["hoek-panel.exe"], WM_CLOSE, 1000).is_ok();
     let stopped_launcher =
         close_component("HoekLauncherWindow", &["hoek-launcher.exe"], WM_CLOSE, 1000).is_ok();
+    let taskbar_result=taskbar.restore();
+    if let Err(e)=&taskbar_result {eprintln!("hoek-wm: taskbar restoration incomplete: {e}");}
+    drop(taskbar);
     let wallpaper_result=wallpaper.restore();
     if let Err(e)=&wallpaper_result {eprintln!("hoek-wm: wallpaper restoration incomplete: {e}");}
     drop(wallpaper);
     drop(control);
-    if n != 0 || !stopped_panel || !stopped_launcher || wallpaper_result.is_err() {
+    if n != 0 || !stopped_panel || !stopped_launcher || wallpaper_result.is_err() || taskbar_result.is_err() {
         eprintln!("hoek-wm: deactivation incomplete; {n} windows did not acknowledge restoration; panel stopped={stopped_panel}, launcher stopped={stopped_launcher}");
         // The requesting --deactivate process reports this code to its caller.
         // Do not block GUI session shutdown with a modal dialog here.

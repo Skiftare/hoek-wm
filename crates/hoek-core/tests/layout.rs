@@ -90,3 +90,30 @@ fn tiles(l:&mut Layout)->Vec<WindowId>{l.placements(SCREEN).iter().map(|p|p.id).
         }else{assert!(expected.is_empty());}
     }
 }
+
+#[test]fn removing_preceding_column_preserves_focused_visual_anchor(){
+    let mut l=Layout::new(0,20);
+    let r=Rect::new(-1000,0,1000,700);
+    for id in 1..=10{l.add(WindowId(id));}
+    l.placements(r);
+    assert!(l.focus(WindowId(4)));l.placements(r);
+    assert!(l.focus(WindowId(6)));
+    let before=l.placements(r).into_iter().find(|p|p.id==WindowId(6)).unwrap();
+    assert_eq!(before.rect.x,-600);
+    assert!(l.remove(WindowId(1)));
+    let after=l.placements(r).into_iter().find(|p|p.id==WindowId(6)).unwrap();
+    assert_eq!(before,after);
+    assert_eq!(l.focus_direction(Right),Some(WindowId(7)));
+    assert_eq!(l.focus_direction(Left),Some(WindowId(6)));
+}
+#[test]fn viewport_does_not_change_requested_column_width_or_clip_rect(){
+    let mut l=Layout::new(10,48);
+    for id in [A,B,C,D]{l.add(id);}
+    let area=Rect::new(-1000,-100,1000,800);
+    let p=l.placements(area);
+    assert_eq!(p.len(),4);
+    assert!(p.iter().all(|tile|tile.rect.width==470));
+    let selected=p.iter().find(|tile|tile.id==D).unwrap();
+    assert!(selected.rect.x>=area.x+10&&selected.rect.x+selected.rect.width<=area.x+area.width-10);
+    assert_eq!(p,l.placements(area));
+}

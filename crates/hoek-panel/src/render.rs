@@ -1,6 +1,6 @@
 // Direct2D owns one HWND render target on the UI thread; DirectWrite handles text.
 // The DEFAULT target permits OS-selected acceleration and software fallback under RDP.
-use crate::layout::{deactivate_button, menu, status_slots, workspace_slot, Box2, Hot};
+use crate::layout::{deactivate_button,fit_title,menu,status_slots,window_slot,workspace_slot,Box2,Hot};
 use hoek_config::Config;
 use std::{
     mem::zeroed,
@@ -162,6 +162,9 @@ impl Renderer {
         dpi: u32,
         cfg: &Config,
         workspace: Option<u8>,
+        workspace_count:Option<u8>,
+        managed_count: Option<usize>,
+        focused_title:Option<&str>,
         clock: &str,
         date: &str,
         battery: Option<&str>,
@@ -292,7 +295,7 @@ impl Renderer {
                 &rule,
             );
             let button = menu(width, height);
-            let ws_slot = workspace_slot(width, height);
+            let ws_slot = workspace_slot(width, height,workspace_count);
             let mid = height / 2.;
             // Original Hoek mark: two angular strokes, drawn as native geometry.
             if button.left >= 36. {
@@ -328,28 +331,27 @@ impl Renderer {
                 }
             }
             if let (Some(slot), Some(n)) = (ws_slot, workspace) {
-                if slot.left >= 95. {
-                    divider(slot.left - 6.);
+                divider(slot.left-5.);
+                if let Some(count)=workspace_count.filter(|c|*c>=n && slot.right-slot.left>=f32::from(*c)*25.) {
+                    // Only created slots are shown; no occupied/empty claim.
+                    for i in 1..=count {
+                        let left=slot.left+f32::from(i-1)*25.;
+                        let chip=Box2 {left:left+1.,right:left+23.,top:slot.top,bottom:slot.bottom};
+                        if i==n {
+                            tile(chip,&surface,&rule);
+                            fill(Box2 {left:chip.left+1.,right:chip.right-1.,top:chip.bottom-2.,bottom:chip.bottom},&accent);
+                        }
+                        label(&i.to_string(),chip.left,chip.right,if i==n {&fg}else{&muted},i==n);
+                    }
+                } else {
+                    tile(slot,&surface,&rule);
+                    fill(Box2 {left:slot.left,top:slot.top+2.,right:slot.left+2.,bottom:slot.bottom-2.},&accent);
+                    let text=if let Some(c)=workspace_count {format!("WS  {}/{}",n,c)}
+                        else {format!("WS  {:02}",n)};
+                    label(&text,slot.left+4.,slot.right,&fg,true);
                 }
-                tile(slot, &surface, &rule);
-                fill(
-                    Box2 {
-                        left: slot.left,
-                        top: slot.top + 2.,
-                        right: slot.left + 2.,
-                        bottom: slot.bottom - 2.,
-                    },
-                    &accent,
-                );
-                label(
-                    &format!("WS  {:02}", n),
-                    slot.left + 4.,
-                    slot.right,
-                    &fg,
-                    true,
-                );
             }
-            // Center launcher: neutral graphite rather than a saturated colored rectangle.
+            // Left launcher: neutral graphite rather than a saturated colored rectangle.
             tile(
                 button,
                 if hot == Hot::Apps {
@@ -378,7 +380,31 @@ impl Renderer {
             } else {
                 label("Apps", button.left, button.right, &fg, true);
             }
-            let slots = status_slots(width, height);
+            // The center is read-only status: count and title are from the
+            // Hoek-managed active workspace, never from an invented task list.
+            if let Some(slot)=window_slot(width,height,workspace_count) {
+                if focused_title.is_some() || managed_count.is_some() {
+                    let mut text_left=slot.left;
+                    let mut text_right=slot.right;
+                    if let Some(count)=managed_count {
+                        if focused_title.is_none() {
+                            label(&format!("{} managed",count),slot.left,slot.right,&muted,false);
+                        } else if slot.right-slot.left>=235. {
+                            let count_left=slot.right-98.;
+                            label(&format!("{} managed",count),count_left,slot.right,&muted,false);
+                            text_right=count_left-8.;
+                        }
+                    }
+                    if let Some(title)=focused_title {
+                        let marker=3.;
+                        fill(Box2 {left:text_left+3.,right:text_left+3.+marker,top:slot.top+5.,bottom:slot.bottom-5.},&accent);
+                        // Label's clipped rectangle cannot obscure adjacent hit targets.
+                        text_left+=12.;
+                        label(&fit_title(title,text_right-text_left),text_left,text_right,&fg,true);
+                    }
+                }
+            }
+            let slots = status_slots(width, height,workspace_count);
             if let Some(slot) = slots[0] {
                 label(clock, slot.left, slot.right, &fg, true);
             }

@@ -27,11 +27,16 @@ impl Column {
     }
 }
 #[derive(Clone, Debug)]
-pub struct Layout { columns: Vec<Column>, selected: usize, gap: i32, percent: u8, scroll: i64 }
+pub struct Layout {
+    columns: Vec<Column>, selected: usize, gap: i32, percent: u8, scroll: i64,
+    // Focus identity and its leading edge relative to the inner viewport
+    // observed at the last layout. Preserve it when other columns disappear.
+    anchor: Option<(WindowId,i64)>,
+}
 impl Default for Layout { fn default() -> Self { Self::new(8, 48) } }
 impl Layout {
     pub fn new(gap_px: i32, default_width_percent: u8) -> Self {
-        Self { columns: Vec::new(), selected: 0, gap: gap_px.max(0), percent: default_width_percent.clamp(1,100), scroll: 0 }
+        Self { columns: Vec::new(), selected: 0, gap: gap_px.max(0), percent: default_width_percent.clamp(1,100), scroll: 0, anchor: None }
     }
     pub fn set_gap(&mut self, px: i32) { self.gap = px.max(0); }
     pub fn set_default_width_percent(&mut self, p: u8) { self.percent = p.clamp(1,100); }
@@ -55,7 +60,7 @@ impl Layout {
         if col.rows.is_empty() {
             self.columns.remove(ci);
             if ci<self.selected {self.selected-=1;} else if ci==self.selected {self.selected=ci.min(self.columns.len().saturating_sub(1));}
-            if self.columns.is_empty(){self.scroll=0;}
+            if self.columns.is_empty(){self.scroll=0;self.anchor=None;}
         } else if ri<col.selected {col.selected-=1;} else if ri==col.selected {col.selected=ri.min(col.rows.len()-1);}
         true
     }
@@ -81,8 +86,8 @@ impl Layout {
         match dir {
             Direction::Up if ri>0=>{col.rows.swap(ri,ri-1);col.selected-=1;}
             Direction::Down if ri+1<col.rows.len()=>{col.rows.swap(ri,ri+1);col.selected+=1;}
-            Direction::Left if ci>0=>{self.columns.swap(ci,ci-1);self.selected-=1;}
-            Direction::Right if ci+1<count=>{self.columns.swap(ci,ci+1);self.selected+=1;}
+            Direction::Left if ci>0=>{self.columns.swap(ci,ci-1);self.selected-=1;self.anchor=None;}
+            Direction::Right if ci+1<count=>{self.columns.swap(ci,ci+1);self.selected+=1;self.anchor=None;}
             _=>return false,
         }
         true
@@ -93,7 +98,7 @@ impl Layout {
         let col=&mut self.columns[src];let id=col.rows.remove(col.selected);
         let empty=col.rows.is_empty(); col.selected=col.selected.min(col.rows.len().saturating_sub(1));
         let target=&mut self.columns[dst];target.rows.push(id);target.selected=target.rows.len()-1;
-        self.selected=dst;
+        self.selected=dst;self.anchor=None;
         if empty {self.columns.remove(src);if src<dst{self.selected-=1;}}
         true
     }
@@ -101,7 +106,7 @@ impl Layout {
         let Some(c)=self.columns.get_mut(self.selected) else{return false};
         if c.rows.len()<=1{return false;}
         let id=c.rows.remove(c.selected);c.selected=c.selected.min(c.rows.len()-1);
-        self.selected+=1;self.columns.insert(self.selected,Column::new(id));true
+        self.selected+=1;self.columns.insert(self.selected,Column::new(id));self.anchor=None;true
     }
     pub fn resize_focused(&mut self,delta_px:i32,area:Rect)->bool{
         let (_,inner)=axis(i64::from(area.width),i64::from(self.gap));
@@ -110,19 +115,29 @@ impl Layout {
         let old=c.width(inner,self.percent);let next=(old+i64::from(delta_px)).clamp(1,inner);
         if old==next{return false;} c.fixed_width=Some(next as i32);true
     }
-    /// O(columns + tiles), on demand. Retain the viewport until focus would leave it.
+    /// O(columns log columns + tiles), on demand. Maximize usable complete columns
+    /// without cropping the focused tile; preserve the nearest preferred camera offset.
     pub fn placements(&mut self,area:Rect)->Vec<Placement>{
         let gap=i64::from(self.gap);
         let (gx,vw)=axis(i64::from(area.width),gap);let (gy,vh)=axis(i64::from(area.height),gap);
-        let mut rail=0i64;let (mut sel_left,mut sel_right)=(0,0);
+        let mut rail=0i64;
+        let mut spans=Vec::with_capacity(self.columns.len());
         for (i,c) in self.columns.iter().enumerate(){
             if i!=0{rail=rail.saturating_add(gx);}
             let right=rail.saturating_add(c.width(vw,self.percent));
-            if i==self.selected{sel_left=rail;sel_right=right;}rail=right;
+            spans.push((rail,right));rail=right;
         }
-        self.scroll=self.scroll.min((rail-vw).max(0));
-        if sel_left<self.scroll{self.scroll=sel_left;}
-        if sel_right-self.scroll>vw{self.scroll=sel_right-vw;}
+        if let Some(&(start,_))=spans.get(self.selected) {
+            let focus=self.focused().expect("nonempty column");
+            let preferred=self.anchor.filter(|(id,_)|*id==focus)
+                .map_or(self.scroll,|(_,x)|start.saturating_sub(x));
+            // Select a camera position that guarantees focus visibility, then
+            // favors whole columns. Windows cannot clip arbitrary client
+            // windows at the output boundary; a partially visible sliver is
+            // not useful when the host must park it to avoid monitor bleed.
+            self.scroll=choose_scroll(&spans,self.selected,vw,gx,preferred);
+            self.anchor=Some((focus,start.saturating_sub(self.scroll)));
+        }else{self.scroll=0;self.anchor=None;}
         let mut out=Vec::with_capacity(self.len());let mut left=-self.scroll;
         for c in &self.columns{
             let width=c.width(vw,self.percent);let n=c.rows.len() as i64;
@@ -141,5 +156,72 @@ impl Layout {
         out
     }
 }
+/// Independent camera policy, using nonnegative rail coordinates. All
+/// candidates keep the focused column fully inside the padded viewport.
+/// Candidate score counts only complete columns inside the physical work
+/// area (including allowed outer gap); tie-break by count then movement.
+/// Each boundary is a possible discontinuity in complete visibility, so
+/// testing both edge-aligned offsets and the preferred offset is sufficient.
+fn choose_scroll(spans:&[(i64,i64)],selected:usize,vw:i64,gap:i64,preferred:i64)->i64 {
+    if vw==0||spans.is_empty(){return 0;}
+    let (a,b)=spans[selected];
+    let last=spans.last().unwrap().1;
+    let low=b.saturating_sub(vw).max(0);
+    let high=a.min(last.saturating_sub(vw).max(0));
+    // Spans are clamped to at most vw; selected range cannot be empty.
+    let low=low.min(high);
+    let preferred=preferred.clamp(low,high);
+    let mut prefix=Vec::with_capacity(spans.len()+1);prefix.push(0i64);
+    for &(l,r) in spans{
+        prefix.push(prefix.last().copied().unwrap().saturating_add(r.saturating_sub(l)));
+    }
+    let score=|s:i64|{
+        let screen_start=s.saturating_sub(gap);
+        let screen_end=s.saturating_add(vw).saturating_add(gap);
+        let first=spans.partition_point(|&(l,_)|l<screen_start);
+        let after=spans.partition_point(|&(_,r)|r<=screen_end);
+        let count=after.saturating_sub(first);
+        let pixels=if count==0{0}else{prefix[after].saturating_sub(prefix[first])};
+        // Left-most gives a deterministic last tie, after nearest preferred.
+        (pixels,count,std::cmp::Reverse(s.abs_diff(preferred)),std::cmp::Reverse(s))
+    };
+    let mut best=preferred;let mut best_score=score(best);
+    let mut consider=|candidate:i64|{
+        let candidate=candidate.clamp(low,high);
+        let value=score(candidate);
+        if value>best_score{best=candidate;best_score=value;}
+    };
+    consider(low);consider(high);
+    for &(l,r) in spans {
+        // Physical screen edges; padded edges are additional stable options.
+        consider(l.saturating_add(gap));
+        consider(r.saturating_sub(vw).saturating_sub(gap));
+        consider(l);
+        consider(r.saturating_sub(vw));
+    }
+    best
+}
 fn axis(length:i64,gap:i64)->(i64,i64){let len=length.max(0);let g=gap.min((len-1).max(0)/2);(g,len-2*g)}
 fn i32_sat(n:i64)->i32{n.clamp(i64::from(i32::MIN),i64::from(i32::MAX)) as i32}
+
+#[cfg(test)]
+mod camera_tests{
+    use super::*;
+    #[test]fn complete_column_beats_two_unusable_slivers(){
+        let spans=[(0,390),(400,790),(800,1190)];
+        // Focus is already visible at 195, but both adjacent columns would be
+        // parked by the Win32 host. Either edge alignment is better. Equal
+        // distance/area is resolved deterministically toward the left.
+        assert_eq!(choose_scroll(&spans,1,800,0,195),0);
+        // Prefer nearer alignment when equally good.
+        assert_eq!(choose_scroll(&spans,1,800,0,220),390);
+    }
+    #[test]fn keeps_current_camera_when_equally_useful(){
+        assert_eq!(choose_scroll(&[(0,100),(110,210),(220,320)],1,210,10,5),5);
+    }
+    #[test]fn extreme_rail_and_zero_width_are_safe(){
+        let m=i64::MAX-1;
+        assert_eq!(choose_scroll(&[(0,1),(m-100,m)],1,100,0,0),m-100);
+        assert_eq!(choose_scroll(&[(0,0)],0,0,0,0),0);
+    }
+}

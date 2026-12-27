@@ -48,6 +48,7 @@ const LEAVE: usize = 11;
 const PRESS: usize = 12;
 static EXPLORER_RESTART: AtomicU32 = AtomicU32::new(0);
 static WS_CHANGE: AtomicU32 = AtomicU32::new(0);
+static STATUS_CHANGE: AtomicU32 = AtomicU32::new(0);
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -78,7 +79,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) 
     if msg >= 0xC000 && msg == EXPLORER_RESTART.load(Relaxed) {
         return post(hwnd, RESHELL, 0);
     }
-    if msg >= 0xC000 && msg == WS_CHANGE.load(Relaxed) {
+    if msg >= 0xC000 && (msg == WS_CHANGE.load(Relaxed) || msg == STATUS_CHANGE.load(Relaxed)) {
         return post(hwnd, PAINT, 0);
     }
     match msg {
@@ -222,6 +223,10 @@ pub fn run() -> Result<(), String> {
         );
         WS_CHANGE.store(
             RegisterWindowMessageW(wide("Hoek.WorkspaceChanged.v1").as_ptr()),
+            Relaxed,
+        );
+        STATUS_CHANGE.store(
+            RegisterWindowMessageW(wide("Hoek.StatusChanged.v1").as_ptr()),
             Relaxed,
         );
         let hwnd = CreateWindowExW(
@@ -534,6 +539,23 @@ impl Panel {
                 None
             }
         };
+        let workspace_count=if wm.is_null(){None}else{
+            let value=GetPropW(wm,wide("Hoek.WorkspaceCount").as_ptr()) as usize;
+            if (1..=9).contains(&value){Some(value as u8)}else{None}
+        };
+        let managed_count=if wm.is_null(){None}else{
+            (GetPropW(wm,wide("Hoek.ManagedCount").as_ptr()) as usize).checked_sub(1)
+        };
+        let focused_title=if wm.is_null(){None}else{
+            let managed=GetPropW(wm,wide("Hoek.FocusedWindow").as_ptr()) as HWND;
+            // Accept only the live foreground HWND published by our WM.
+            // GetWindowTextW retrieves the top-level caption, not browser DOM or UI content.
+            if !managed.is_null() && IsWindow(managed)!=0 && managed==GetForegroundWindow() {
+                let mut title=[0u16;257];
+                let copied=GetWindowTextW(managed,title.as_mut_ptr(),title.len() as i32);
+                if copied>0 {Some(String::from_utf16_lossy(&title[..copied as usize]))} else {None}
+            } else {None}
+        };
         // One reconstruction on device loss; no busy retry loop if the adapter is gone.
         for _ in 0..2 {
             match renderer.paint(
@@ -542,6 +564,9 @@ impl Panel {
                 d,
                 &self.cfg,
                 ws,
+                workspace_count,
+                managed_count,
+                focused_title.as_deref(),
                 &clock,
                 &date,
                 battery.as_deref(),

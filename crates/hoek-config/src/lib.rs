@@ -131,6 +131,9 @@ impl Wallpaper {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DesktopConfig {
+    /// Request standard Windows taskbar auto-hide for an enabled bottom panel.
+    /// Session owner restores original native state when Hoek exits.
+    pub replace_taskbar: bool,
     /// Keep the original wallpaper unless a bundled asset is explicitly selected.
     pub wallpaper: Wallpaper,
 }
@@ -154,7 +157,7 @@ impl Default for PanelConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            edge: Edge::Top,
+            edge: Edge::Bottom,
             height_px: 38,
         }
     }
@@ -337,6 +340,7 @@ impl Config {
     pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
         let mut cfg: Self = toml::from_str(input.trim_start_matches('\u{feff}'))
             .map_err(|e| ConfigError(e.to_string()))?;
+        cfg.hotkeys.migrate_legacy_navigation(input);
         cfg.validate()?;
         cfg.appearance.migrate_legacy_palette();
         Ok(cfg)
@@ -364,6 +368,8 @@ impl Config {
             "launcher.max_results: expected 1..64",
         )?;
         self.terminal.validate()?;
+        ensure(!self.desktop.replace_taskbar || (self.panel.enabled && self.panel.edge == Edge::Bottom),
+            "desktop.replace_taskbar: requires panel.enabled=true and panel.edge=bottom")?;
         ensure(self.rules.len() <= 256, "rules: maximum 256 entries")?;
         for (i, rule) in self.rules.iter().enumerate() {
             ensure(
@@ -401,6 +407,9 @@ impl Config {
         let modifier = parse_modifiers(&self.hotkeys.modifier)
             .map_err(|e| ConfigError(format!("hotkeys.mod: {e}")))?;
         let mut map = default_bindings();
+        // A pre-existing custom Mod profile continues to move all its ordinary
+        // navigation bindings with Mod; stock uses independent Win arrows/digits.
+        if modifier != 11 { legacy_navigation(&mut map); }
         for (action, chord) in &self.hotkeys.bindings {
             ensure(
                 map.contains_key(action),
@@ -445,15 +454,58 @@ fn matches_name(pattern: &str, lowercase_name: &str) -> bool {
     }
 }
 
+fn legacy_navigation(m: &mut BTreeMap<String, String>) {
+    for (direction,key) in [("left","H"),("right","L"),("up","K"),("down","J")] {
+        m.insert(format!("focus-{direction}"), format!("Mod+{key}"));
+    }
+    for n in 1..=9 { m.insert(format!("workspace-{n}"), format!("Mod+{n}")); }
+}
+
+impl HotkeyConfig {
+    // Migrate only the complete exact previous stock table (either full or example).
+    // If even one binding differs, explicit user choices win; nothing is written.
+    fn migrate_legacy_navigation(&mut self, input: &str) {
+        if self.modifier != "Win+Ctrl+Alt" { return; }
+        let mut full = default_bindings();
+        legacy_navigation(&mut full);
+        let mut sample = full.clone();
+        sample.retain(|name, _| {
+            (!name.starts_with("workspace-") && !name.starts_with("send-to-workspace-"))
+                || name == "workspace-1" || name == "send-to-workspace-1"
+        });
+        let mut early_full = full.clone();
+        early_full.remove("terminal");
+        let mut early_sample = sample.clone();
+        early_sample.remove("terminal");
+        if self.bindings == full || self.bindings == sample
+            || self.bindings == early_full || self.bindings == early_sample
+        {
+            // The new sample contains an explicit replace_taskbar key. A
+            // user reverting its stock-shaped navigation table intentionally
+            // must keep those values instead of migrating back again.
+            let new_schema = toml::from_str::<toml::Value>(input.trim_start_matches('\u{feff}'))
+                .ok()
+                .is_some_and(|v| v.get("desktop").and_then(|d| d.get("replace_taskbar")).is_some());
+            if new_schema { return; }
+            for (direction, arrow) in [("left","Left"),("right","Right"),("up","Up"),("down","Down")] {
+                self.bindings.insert(format!("focus-{direction}"), format!("Win+{arrow}"));
+            }
+            for n in 1..=9 {
+                let name = format!("workspace-{n}");
+                if let Some(binding) = self.bindings.get_mut(&name) {
+                    *binding = format!("Win+{n}");
+                }
+            }
+        }
+    }
+}
+
 fn default_bindings() -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
-    for (direction, key, arrow) in [
-        ("left", "H", "Left"),
-        ("right", "L", "Right"),
-        ("up", "K", "Up"),
-        ("down", "J", "Down"),
+    for (direction, arrow) in [
+        ("left","Left"),("right","Right"),("up","Up"),("down","Down"),
     ] {
-        m.insert(format!("focus-{direction}"), format!("Mod+{key}"));
+        m.insert(format!("focus-{direction}"), format!("Win+{arrow}"));
         m.insert(format!("move-{direction}"), format!("Mod+{arrow}"));
     }
     for (action, key) in [
@@ -470,7 +522,7 @@ fn default_bindings() -> BTreeMap<String, String> {
         m.insert(action.into(), key.into());
     }
     for n in 1..=9 {
-        m.insert(format!("workspace-{n}"), format!("Mod+{n}"));
+        m.insert(format!("workspace-{n}"), format!("Win+{n}"));
         m.insert(format!("send-to-workspace-{n}"), format!("Mod+F{n}"));
     }
     m
@@ -549,3 +601,4 @@ fn vk(s: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests;
+

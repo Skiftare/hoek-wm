@@ -32,8 +32,13 @@ fn triple_modifier_defaults_are_distinct_and_avoid_office_key() {
     );
     assert!(b
         .iter()
-        .filter(|b| b.action != "terminal")
+        .filter(|b| b.action != "terminal" && !b.action.starts_with("focus-") && !b.action.starts_with("workspace-"))
         .all(|b| b.modifiers == 11));
+    for (direction, vk) in [("left",0x25),("up",0x26),("right",0x27),("down",0x28)] {
+        assert!(b.contains(&Binding { action: format!("focus-{direction}"), modifiers: 8, vk }));
+    }
+    for n in 1..=9 { assert!(b.contains(&Binding { action: format!("workspace-{n}"), modifiers: 8, vk: u32::from(b'0')+n })); }
+    assert!(!b.iter().any(|b| b.modifiers == 8 && [b'H',b'J',b'K',b'L'].iter().any(|k| u32::from(*k) == b.vk)));
     assert!(b.contains(&Binding {
         action: "terminal".into(),
         modifiers: 8,
@@ -106,7 +111,7 @@ fn invalid_configuration_is_rejected() {
         "[[rules]]\naction='tile'",
         "[[rules]]\nexe='foo*bar'\naction='float'",
         "[hotkeys.bindings]\nquit=''",
-        "[hotkeys.bindings]\nfocus-left='mod+l'",
+        "[hotkeys.bindings]\nfocus-left='Win+Right'",
         "[hotkeys.bindings]\nfocus-left='A'",
         "[hotkeys.bindings]\nfoo='Mod+A'",
         "[hotkeys]\nmod='Ctrl+ctrl'",
@@ -268,7 +273,7 @@ muted = "#95a0ad"
     let mut defaults = AppearanceConfig::default();
     defaults.radius_px = 4;
     assert_eq!(cfg.appearance, defaults);
-    let custom = Config::from_toml(&old.replace("#101419", "#202020")).unwrap();
+    let custom = Config::from_toml(&old_without_new_key.replace("#101419", "#202020")).unwrap();
     assert_eq!(custom.appearance.background, Rgb::new(32, 32, 32));
     assert_eq!(custom.appearance.accent, Rgb::new(114, 222, 209));
     let partial = Config::from_toml("[appearance]\naccent='#72ded1'").unwrap();
@@ -280,6 +285,8 @@ fn desktop_changes_are_opt_in_and_only_bundled_wallpapers_are_valid() {
     let c = Config::default();
     assert!(c.layout.prevent_minimize);
     assert!(!c.panel.enabled);
+    assert_eq!(c.panel.edge, Edge::Bottom);
+    assert!(!c.desktop.replace_taskbar);
     assert_eq!(c.desktop.wallpaper, Wallpaper::Keep);
     assert_eq!(c.desktop.wallpaper.asset_name(), None);
     for (name, wallpaper, asset) in [
@@ -313,3 +320,44 @@ fn desktop_changes_are_opt_in_and_only_bundled_wallpapers_are_valid() {
             .enabled
     );
 }
+
+#[test]
+fn taskbar_replacement_requires_explicit_enabled_bottom_panel() {
+    for s in [
+        "[desktop]\nreplace_taskbar=true",
+        "[desktop]\nreplace_taskbar=true\n[panel]\nenabled=false\nedge='bottom'",
+        "[desktop]\nreplace_taskbar=true\n[panel]\nenabled=true\nedge='top'",
+        "[desktop]\nreplace_taskbar='true'",
+    ] {
+        assert!(Config::from_toml(s).is_err(), "{s}");
+    }
+    let c = Config::from_toml("[desktop]\nreplace_taskbar=true\n[panel]\nenabled=true").unwrap();
+    assert!(c.desktop.replace_taskbar);
+    assert_eq!(c.panel.edge, Edge::Bottom);
+    let explicit_top = Config::from_toml("[panel]\nenabled=true\nedge='top'").unwrap();
+    assert_eq!(explicit_top.panel.edge, Edge::Top);
+}
+
+#[test]
+fn only_complete_old_stock_binding_profile_migrates() {
+    let old = include_str!("../config.example.toml")
+        .replace("focus-left = \"Win+Left\"", "focus-left = \"Mod+H\"")
+        .replace("focus-right = \"Win+Right\"", "focus-right = \"Mod+L\"")
+        .replace("focus-up = \"Win+Up\"", "focus-up = \"Mod+K\"")
+        .replace("focus-down = \"Win+Down\"", "focus-down = \"Mod+J\"")
+        .replace("workspace-1 = \"Win+1\"", "workspace-1 = \"Mod+1\"");
+    // A prior generated file lacked the new desktop key entirely.
+    let old_without_new_key = old.lines().filter(|l| !l.starts_with("replace_taskbar =")).collect::<Vec<_>>().join("\n");
+    let c = Config::from_toml(&old_without_new_key).unwrap();
+    assert_eq!(c.bindings().unwrap(), Config::default().bindings().unwrap());
+    // Explicitly reverting the new sample is a deliberate user customization.
+    let reverted = Config::from_toml(&old).unwrap();
+    assert!(reverted.bindings().unwrap().contains(&Binding { action: "focus-left".into(), modifiers: 11, vk: b'H'.into() }));
+    let custom = Config::from_toml(&old.replace("grow = \"Mod+Period\"", "grow = \"Mod+F10\"")).unwrap();
+    assert!(custom.bindings().unwrap().contains(&Binding { action: "focus-left".into(), modifiers: 11, vk: b'H'.into() }));
+    let partial = Config::from_toml("[hotkeys.bindings]\nfocus-left='Mod+H'").unwrap();
+    assert!(partial.bindings().unwrap().contains(&Binding { action: "focus-left".into(), modifiers: 11, vk: b'H'.into() }));
+    let alternate = Config::from_toml("[hotkeys]\nmod='Ctrl+Alt'").unwrap();
+    assert!(alternate.bindings().unwrap().contains(&Binding { action: "focus-right".into(), modifiers: 3, vk: b'L'.into() }));
+}
+

@@ -3,6 +3,14 @@
 mod ack;
 #[cfg(any(windows, test))]
 mod frame;
+#[cfg(any(windows, test))]
+mod workspaces;
+#[cfg(any(windows, test))]
+mod hotkeys;
+#[cfg(any(windows, test))]
+mod taskbar;
+#[cfg(any(windows, test))]
+mod recovery;
 #[cfg(windows)]
 mod wallpaper;
 #[cfg(windows)]
