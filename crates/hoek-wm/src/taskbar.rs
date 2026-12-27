@@ -294,7 +294,13 @@ mod native{
             let now=shell()?;
             if matching(&now,o,b)!=Some(h)||!marked(h,o){return Err("Taskbar was recreated during visibility request".into());}
             if (unsafe{IsWindowVisible(h)!=0})==visible{stable+=1;}else{stable=0;}
-            if stable>=3&&ping(h){return Ok(());}
+            if stable>=3&&ping(h){
+                let acknowledged=shell()?;
+                if matching(&acknowledged,o,b)==Some(h)&&marked(h,o)&&(unsafe{IsWindowVisible(h)!=0})==visible{
+                    return Ok(());
+                }
+                return Err("Taskbar changed during visibility acknowledgement".into());
+            }
         }
         Err("Windows did not acknowledge taskbar visibility; recovery retained".into())
     }
@@ -421,8 +427,7 @@ mod native{
             unsafe{
                 if MoveFileExW(wide(&temp).as_ptr(),wide(&path).as_ptr(),MOVEFILE_WRITE_THROUGH)==0{
                     let err=std::io::Error::last_os_error();
-                    let _=fs::remove_file(&temp);
-                    return Err(format!("Cannot publish taskbar recovery (existing record not overwritten): {err}"));
+                    return Err(format!("Cannot publish taskbar recovery (existing record not overwritten; unused temp retained): {err}"));
                 }
             }
             let (file,verified)=open_record(&path)?.ok_or("Published recovery record disappeared")?;

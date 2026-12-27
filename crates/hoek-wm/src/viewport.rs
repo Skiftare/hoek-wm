@@ -8,9 +8,34 @@ pub fn fits(r: Rect, a: Rect) -> bool {
         && i64::from(r.x) + i64::from(r.width) <= i64::from(a.x) + i64::from(a.width)
         && i64::from(r.y) + i64::from(r.height) <= i64::from(a.y) + i64::from(a.height)
 }
+/// Prove a ready bottom AppBar is actually reflected in rcWork. A painted
+/// but unregistered panel must not authorize native taskbar hiding.
+pub fn replacement_ready(work:Rect,screen:Rect,bar:Rect)->bool{
+    let right=|r:Rect|i64::from(r.x)+i64::from(r.width);
+    let bottom=|r:Rect|i64::from(r.y)+i64::from(r.height);
+    fits(work,screen) && bar.width>0 && bar.height>0 &&
+        i64::from(bar.x)>=i64::from(screen.x)-1 && right(bar)<=right(screen)+1 &&
+        i64::from(bar.y)>=i64::from(screen.y) && bottom(bar)<=bottom(screen)+1 &&
+        i64::from(bar.y)+1>=bottom(work) &&
+        i64::from(bar.x)<=i64::from(work.x)+1 && right(bar)+1>=right(work)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_requires_real_reservation_and_width(){
+        let screen=Rect::new(0,0,1920,1080);
+        let bar=Rect::new(0,1032,1920,48);
+        assert!(replacement_ready(Rect::new(0,0,1920,1032),screen,bar));
+        assert!(!replacement_ready(screen,screen,bar));
+        assert!(!replacement_ready(Rect::new(0,0,1920,1032),screen,Rect::new(100,1032,200,48)));
+        assert!(!replacement_ready(Rect::new(0,0,1920,1032),screen,Rect::new(0,1032,1920,80)));
+    }
+    #[test]
+    fn replacement_supports_negative_monitor_origin(){
+        let screen=Rect::new(-1920,-40,1920,1080);
+        assert!(replacement_ready(Rect::new(-1920,-40,1920,1032),screen,Rect::new(-1920,992,1920,48)));
+    }
     #[test]
     fn left_monitor() {
         let a = Rect::new(-1920, -20, 1920, 1000);

@@ -324,12 +324,7 @@ impl PanelWatch{
         // visible HWND. Work area must stop at or above the bar's top.
         let Some((work,screen))=os::work(os::mon(id))else{return false};
         let Some(bar)=os::bounds(id)else{return false};
-        let right=|r:hoek_core::Rect|i64::from(r.x)+i64::from(r.width);
-        let bottom=|r:hoek_core::Rect|i64::from(r.y)+i64::from(r.height);
-        bar.width>0 && bar.height>0 && work.width>0 && work.height>0 &&
-            i64::from(bar.x)>=i64::from(screen.x)-1 && right(bar)<=right(screen)+1 &&
-            i64::from(bar.y)>=i64::from(screen.y) && bottom(bar)<=bottom(screen)+1 &&
-            i64::from(bar.y)+1>=bottom(work)
+        crate::viewport::replacement_ready(work,screen,bar)
     }
     fn wait_ready(&self,single_monitor:bool)->Result<(),String>{
         let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
@@ -503,10 +498,12 @@ fn recover_taskbar_if_orphan()->Result<(),String>{
         let err=GetLastError();
         if lock.is_null(){return Err("Cannot verify inactive Hoek session for taskbar recovery".into())}
         if err==ERROR_ALREADY_EXISTS{CloseHandle(lock);return Ok(())}
-        let panel=FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null());
-        let result=if !panel.is_null(){
-            Err("A Hoek panel is still active; automatic taskbar recovery postponed. Run --deactivate or --recover explicitly.".into())
-        }else{crate::taskbar::recover_owned_pending()};
+        let result=(||->Result<(),String>{
+            if !crate::taskbar::has_owned_pending()?{return Ok(())}
+            let panel=FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null());
+            if !panel.is_null(){return Err("A Hoek panel is still active; automatic taskbar recovery postponed. Run --deactivate or --recover explicitly.".into())}
+            crate::taskbar::recover_owned_pending()
+        })();
         CloseHandle(lock);
         result
     }
@@ -671,9 +668,9 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     // The session singleton is already held and there are no unresolved window
     // claims. Restore any stale taskbar transaction before claiming geometry.
     // Close only a possible Hoek orphan when that transaction exists.
-    if crate::taskbar::has_pending()? {
+    if crate::taskbar::has_owned_pending()? {
         close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,2000)?;
-        crate::taskbar::recover_pending()?;
+        crate::taskbar::recover_owned_pending()?;
     }
     control.listen()?;
     let panel_enabled=with_panel && cfg.panel.enabled;

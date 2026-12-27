@@ -46,6 +46,9 @@ mod tests{
         assert!(!can_fallback(wanted,fallback,1409,&[wanted,fallback]));
         assert!(!can_fallback(wanted,wanted,1409,&[]));
         assert!(!can_fallback(wanted,Chord{mods:8,vk:0x4c},1409,&[]));
+        let launcher=Chord{mods:8,vk:0x44};let search_fallback=Chord{mods:11,vk:0x20};
+        assert!(can_fallback(launcher,search_fallback,1409,&[launcher]));
+        assert!(!can_fallback(launcher,search_fallback,1409,&[launcher,search_fallback]));
     }
     #[test]fn stable_diagnostic_bits_and_effective_encoding(){
         assert_eq!(diagnostic_bit("terminal"),1);
