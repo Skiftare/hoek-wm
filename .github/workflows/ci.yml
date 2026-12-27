@@ -1,19 +1,21 @@
 name: Build and test Hoek
 on:
   push:
-    branches-ignore: ['release/**']
+    branches-ignore: ['release/**', 'prototypes/**']
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   portable:
+    if: ${{ !startsWith(github.ref, 'refs/heads/prototypes/') && !startsWith(github.head_ref, 'prototypes/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable
       - run: cargo test --workspace --locked
   windows:
+    if: ${{ !startsWith(github.ref, 'refs/heads/prototypes/') && !startsWith(github.head_ref, 'prototypes/') }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4

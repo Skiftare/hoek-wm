@@ -1,0 +1,43 @@
+name: Pure future prototype QA
+on:
+  push:
+    branches: ['prototypes/**']
+permissions:
+  contents: read
+jobs:
+  standalone-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # v4.2.2, official actions/checkout release commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+      - name: Pin reviewed Rust compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup run 1.100.1 rustc --version --verbose
+      - name: Compile and run independent pure models
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$temp_dir"' EXIT
+          for name in maintenance_policy module_manifest protocol_model wire_frame overview_model; do
+            echo "Testing standalone $name"
+            rustup run 1.100.1 rustc --edition=2021 --test "prototypes/standalone/$name.rs" -o "$temp_dir/$name-tests"
+            "$temp_dir/$name-tests"
+          done
+      - name: Validate pure MSI authoring inventory
+        shell: bash
+        working-directory: installer/msi-prototype
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -B -m unittest -v test_inventory.py
+      # No cargo dependency fetch, Windows installer, native desktop action,
+      # credentials, publishing or upload-artifact step.
