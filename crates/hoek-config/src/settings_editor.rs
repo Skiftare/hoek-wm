@@ -57,6 +57,7 @@ pub struct DesktopSettings {
     pub wallpaper: Wallpaper,
     pub keyboard_profile: KeyboardProfile,
     pub theme_preset: ThemePresetChoice,
+    pub launcher_text_scale_percent: u16,
 }
 
 impl From<&Config> for DesktopSettings {
@@ -71,6 +72,7 @@ impl From<&Config> for DesktopSettings {
             keyboard_profile: c.hotkeys.profile,
             theme_preset: ThemePresetChoice::from_name(c.theme.preset.as_deref()
                 .unwrap_or(crate::theme_presets::DEFAULT_THEME)),
+            launcher_text_scale_percent: c.launcher.text_scale_percent,
         }
     }
 }
@@ -191,6 +193,7 @@ impl SettingsEditor {
         desired.desktop.taskbar_mode = settings.taskbar_mode;
         desired.desktop.wallpaper = settings.wallpaper;
         desired.hotkeys.profile = settings.keyboard_profile;
+        desired.launcher.text_scale_percent = settings.launcher_text_scale_percent;
         if previous.theme_preset != settings.theme_preset {
             let name = settings.theme_preset.builtin_name()
                 .ok_or_else(|| error("A custom base theme must be selected by name in config.toml"))?;
@@ -259,6 +262,11 @@ impl SettingsEditor {
             // Only update the base selection leaf. Custom presets and all
             // explicit [appearance] fields/comments remain unchanged.
             set_value(&mut doc, &["theme"], "preset", name.into())?;
+        }
+
+        if previous.launcher_text_scale_percent != settings.launcher_text_scale_percent {
+            set_value(&mut doc, &["launcher"], "text_scale_percent",
+                i64::from(settings.launcher_text_scale_percent).into())?;
         }
 
         // Adding a schema marker to a very old exact stock config can
@@ -777,5 +785,66 @@ mod theme_settings_tests {
         assert!(saved.contains("accent='#72ded1'"));
         assert!(!saved.contains("[theme]"));
         assert!(editor.config.resolved_theme().unwrap().migrated_legacy_palette);
+    }
+}
+
+#[cfg(test)]
+mod launcher_text_scale_settings_tests {
+    use super::*;
+    #[test]
+    fn scale_apply_preserves_comments_theme_and_advanced_monitor_rules() {
+        let d=tempfile::tempdir().unwrap();
+        let p=d.path().join("config.toml");
+        let source="\u{feff}# saved user preferences\n[theme]\npreset='my-dark'\n[theme.presets.my-dark]\nbackground='#223344' # custom\n[appearance]\naccent='#123456' # override\n[panel]\nscope='all'\n[[panel.monitors]]\nselector='primary'\nheight_px=41 # advanced\n[launcher]\nmax_results=12 # existing preference\ntext_scale_percent=110 # my readability\n";
+        fs::write(&p,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&p)).unwrap();
+        let before_theme=editor.config.theme.clone();
+        let before_panel=editor.config.panel.clone();
+        let mut settings=editor.settings();
+        assert_eq!(settings.launcher_text_scale_percent,110);
+        settings.launcher_text_scale_percent=175;
+        editor.apply(settings).unwrap();
+        let saved=fs::read_to_string(&p).unwrap();
+        assert!(saved.starts_with('\u{feff}'));
+        for kept in ["# saved user preferences","preset='my-dark'","background='#223344' # custom",
+            "accent='#123456' # override","scope='all'","selector='primary'","height_px=41 # advanced",
+            "max_results=12 # existing preference","# my readability"]
+        {
+            assert!(saved.contains(kept),"missing {kept}: {saved}");
+        }
+        let c=Config::from_toml(&saved).unwrap();
+        assert_eq!(c.theme,before_theme);
+        assert_eq!(c.panel,before_panel);
+        assert_eq!(c.launcher.max_results,12);
+        assert_eq!(c.launcher.text_scale_percent,175);
+        assert_eq!(c.launcher.scale_font_height(-20).unwrap(),-35);
+        assert_eq!(editor.settings().launcher_text_scale_percent,175);
+    }
+
+    #[test]
+    fn legacy_launcher_scale_default_noop_and_invalid_apply_are_read_only() {
+        let d=tempfile::tempdir().unwrap();
+        let p=d.path().join("config.toml");
+        let source="# old launcher\n[launcher]\nmax_results=10 # keep\n";
+        fs::write(&p,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&p)).unwrap();
+        assert_eq!(editor.settings().launcher_text_scale_percent,100);
+        editor.apply(editor.settings()).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(),source);
+        for invalid in [0,99,201,u16::MAX] {
+            let mut attempted=editor.settings();
+            attempted.launcher_text_scale_percent=invalid;
+            attempted.panel_enabled=true; // no partial application on error
+            assert!(editor.apply(attempted).unwrap_err().to_string().contains("100..200"));
+            assert_eq!(fs::read_to_string(&p).unwrap(),source);
+            assert!(!editor.settings().panel_enabled);
+            assert_eq!(editor.settings().launcher_text_scale_percent,100);
+        }
+        let mut value=editor.settings();
+        value.launcher_text_scale_percent=200;
+        editor.apply(value).unwrap();
+        let saved=fs::read_to_string(&p).unwrap();
+        assert!(saved.contains("max_results=10 # keep"));
+        assert_eq!(Config::from_toml(&saved).unwrap().launcher.text_scale_percent,200);
     }
 }

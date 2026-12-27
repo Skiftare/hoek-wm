@@ -23,6 +23,9 @@ const S_SCOPE_LABEL:i32=316;
 const S_SCOPE:i32=317;
 const S_THEME_LABEL:i32=318;
 const S_THEME:i32=319;
+const S_SCALE_LABEL:i32=320;
+const S_SCALE:i32=321;
+const SCALE_INVALID:&str="Launcher text scale must be a whole percentage from 100 to 200.";
 const DEFAULT_INFO:&str="Apply then reactivate. Theme base keeps explicit appearance overrides. Per-monitor rules: config.toml. Native desktops required. Hoek Mod uses left Win; F24 needs external mapping. Custom bindings preserved.";
 const ALL_INFO:&str="All monitors keeps Windows taskbars in Phase A. Replacement is unavailable. Per-monitor rules: config.toml. Apply then reactivate.";
 const ALL_REPLACE_CONFLICT:&str="All monitors keeps native Windows taskbars in Phase A. Uncheck Replace Windows taskbar or select Primary monitor before Apply.";
@@ -69,10 +72,32 @@ fn theme_choice(index:isize)->Result<ThemePresetChoice,String>{
     }
 }
 
+fn parse_launcher_scale(input:&str)->Result<u16,String>{
+    if input.len()!=3 || !input.bytes().all(|b|b.is_ascii_digit()){
+        return Err(SCALE_INVALID.into());
+    }
+    let percent=input.parse::<u16>().map_err(|_|SCALE_INVALID.to_string())?;
+    if !(100..=200).contains(&percent){return Err(SCALE_INVALID.into());}
+    Ok(percent)
+}
+
+unsafe fn read_launcher_scale(h:HWND)->Result<u16,String>{
+    let control=GetDlgItem(h,S_SCALE);
+    if control.is_null() || !(1..=3).contains(&GetWindowTextLengthW(control)){
+        return Err(SCALE_INVALID.into());
+    }
+    let mut buffer=[0u16;4];
+    let len=GetWindowTextW(control,buffer.as_mut_ptr(),buffer.len() as i32);
+    if !(1..=3).contains(&len){return Err(SCALE_INVALID.into());}
+    let input=String::from_utf16(&buffer[..len as usize]).map_err(|_|SCALE_INVALID.to_string())?;
+    parse_launcher_scale(&input)
+}
+
 unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
     let edge=read_edge(h)?;
     let panel_scope=read_scope(h)?;
     let theme_preset=theme_choice(SendMessageW(GetDlgItem(h,S_THEME),CB_GETCURSEL,0,0))?;
+    let launcher_text_scale_percent=read_launcher_scale(h)?;
     let wallpaper=match SendMessageW(GetDlgItem(h,S_WALL),CB_GETCURSEL,0,0){
         0=>Wallpaper::Keep,1=>Wallpaper::Graphite,2=>Wallpaper::Amber,3=>Wallpaper::Monolith,
         _=>return Err("Select a wallpaper.".into()),
@@ -89,7 +114,7 @@ unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
     if let Some(reason)=replacement_conflict(panel_enabled,edge,panel_scope,replace_taskbar){
         return Err(reason.into());
     }
-    Ok(DesktopSettings{panel_enabled,panel_edge:edge,panel_scope,replace_taskbar,taskbar_mode,wallpaper,keyboard_profile,theme_preset})
+    Ok(DesktopSettings{panel_enabled,panel_edge:edge,panel_scope,replace_taskbar,taskbar_mode,wallpaper,keyboard_profile,theme_preset,launcher_text_scale_percent})
 }
 unsafe fn add_combo(h:HWND,id:i32,items:&[&str],selected:usize)->Result<(),String>{
     let combo=GetDlgItem(h,id);
@@ -125,7 +150,14 @@ unsafe fn layout(h:HWND){
     pos(S_REPLACE,g,y,mode_left-g/2,line);
     pos(S_MODE,g+mode_left,y,w-mode_left,dip(132,dpi));
     y+=line+g/2;
-    pos(S_WORK_LABEL,g,y,w,line);
+    // Keep the text scale on the workspaces row to preserve vertical room
+    // on small laptops. It is only a launcher setting, not OS text scale.
+    pos(S_WORK_LABEL,g,y,scope_split,line);
+    let scale_x=g+scope_split+g;
+    let scale_area=(w-scope_split-g).max(1);
+    let edit_w=dip(56,dpi).min((scale_area/3).max(1));
+    pos(S_SCALE_LABEL,scale_x,y,(scale_area-edit_w-g/2).max(1),line);
+    pos(S_SCALE,scale_x+scale_area-edit_w,y,edit_w,line);
     y+=line+g/2;
     pos(S_KEY_LABEL,g,y,mode_left-g/2,line);
     pos(S_KEY,g+mode_left,y,w-mode_left,dip(132,dpi));
@@ -150,7 +182,7 @@ unsafe fn scale_font(h:HWND)->Font{
         CreateFontIndirectW(&metrics.lfMessageFont)
     }else{null_mut()};
     let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
-    for id in S_TITLE..=S_THEME{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    for id in S_TITLE..=S_SCALE{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
     Font(f)
 }
 unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -231,7 +263,11 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         control(h,S_SCOPE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         let replace=control(h,S_REPLACE,"BUTTON","Replace Windows taskbar",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
         control(h,S_MODE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
-        control(h,S_WORK_LABEL,"STATIC","Workspaces: native Windows desktops (supported OS required)",0)?;
+        control(h,S_WORK_LABEL,"STATIC","Workspaces: native Windows",0)?;
+        control(h,S_SCALE_LABEL,"STATIC","Launcher text (%)",0)?;
+        let scale=control(h,S_SCALE,"EDIT",&settings.launcher_text_scale_percent.to_string(),
+            WS_TABSTOP|WS_BORDER|ES_NUMBER as u32)?;
+        SendMessageW(scale,EM_SETLIMITTEXT,3,0);
         control(h,S_KEY_LABEL,"STATIC","Keyboard profile",0)?;
         control(h,S_KEY,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         let theme_label=if editor.has_appearance_overrides(){"Theme base (overrides kept)"}else{"Appearance theme"};
@@ -264,7 +300,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         current_font=scale_font(h);layout(h);
         EnableWindow(owner,0);let _reenable=Owner(owner);
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);SetFocus(panel);
-        let order=[S_PANEL,S_EDGE,S_SCOPE,S_REPLACE,S_MODE,S_KEY,S_THEME,S_WALL,S_APPLY,S_CANCEL];
+        let order=[S_PANEL,S_EDGE,S_SCOPE,S_REPLACE,S_MODE,S_SCALE,S_KEY,S_THEME,S_WALL,S_APPLY,S_CANCEL];
         let mut msg:MSG=std::mem::zeroed();
         while IsWindow(h)!=0{
             let next=GetMessageW(&mut msg,null_mut(),0,0);
@@ -304,6 +340,15 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn launcher_text_scale_input_accepts_only_bounded_integer_percentages(){
+        for value in ["100","125","175","200"]{
+            assert_eq!(parse_launcher_scale(value).unwrap(),value.parse::<u16>().unwrap());
+        }
+        for invalid in ["","99","201","-1","1000"," 100","100 ","1.5","abc","１００"]{
+            assert!(parse_launcher_scale(invalid).is_err(),"{invalid}");
+        }
+    }
     #[test]
     fn theme_dropdown_maps_only_visible_supported_choices(){
         assert_eq!(theme_choice(0).unwrap(),ThemePresetChoice::Graphite);

@@ -236,11 +236,34 @@ impl PanelConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct LauncherConfig {
     pub max_results: usize,
+    /// Additional launcher font scale, applied once to the already
+    /// DPI-resolved font height. Does not modify Windows text scale.
+    pub text_scale_percent: u16,
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
-        Self { max_results: 8 }
+        Self { max_results: 8, text_scale_percent: 100 }
+    }
+}
+
+impl LauncherConfig {
+    fn validate_text_scale(&self) -> Result<(), ConfigError> {
+        ensure((100..=200).contains(&self.text_scale_percent),
+            "launcher.text_scale_percent: expected 100..200")
+    }
+
+    /// Scale a signed font height (e.g. LOGFONT.lfHeight) exactly once.
+    /// Input is the renderer's already-DPI-resolved height, not an unscaled
+    /// logical pixel size. Preserve negative character-height semantics,
+    /// round to the nearest integer, and reject overflow/invalid percentages.
+    /// This pure helper never changes the OS or allocates a font.
+    pub fn scale_font_height(&self, base: i32) -> Result<i32, ConfigError> {
+        self.validate_text_scale()?;
+        let magnitude = i64::from(base).abs() * i64::from(self.text_scale_percent);
+        let rounded = (magnitude + 50) / 100;
+        let signed = if base < 0 { -rounded } else { rounded };
+        i32::try_from(signed).map_err(|_| ConfigError("launcher: scaled font height out of range".into()))
     }
 }
 
@@ -469,6 +492,7 @@ impl Config {
             (1..=64).contains(&self.launcher.max_results),
             "launcher.max_results: expected 1..64",
         )?;
+        self.launcher.validate_text_scale()?;
         self.terminal.validate()?;
         ensure(!self.desktop.replace_taskbar || (self.panel.enabled && self.panel.edge == Edge::Bottom),
             "desktop.replace_taskbar: requires panel.enabled=true and panel.edge=bottom")?;

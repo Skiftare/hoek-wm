@@ -4,6 +4,8 @@
 mod search;
 #[cfg(any(test, windows))]
 mod grid_model;
+#[cfg(any(test, windows))]
+mod pin_store;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]

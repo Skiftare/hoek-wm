@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/hoek-core","crates/hoek-config","crates/hoek-wm","crates/hoek-panel","crates/hoek-launcher","crates/hoek-update"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 publish = false
 

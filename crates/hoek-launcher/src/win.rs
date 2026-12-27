@@ -124,6 +124,7 @@ fn blend(a: u32, b: u32) -> u32 {
 
 struct Theme {
     bg: u32, fg: u32, accent: u32, muted: u32,
+    text_scale: u16,
     brush: HBRUSH, accent_brush: HBRUSH, selection_brush: HBRUSH,
 }
 impl Drop for Theme {
@@ -193,17 +194,27 @@ unsafe fn draw_item(d: &DRAWITEMSTRUCT, c: &Theme) {
 }
 
 fn dip(n: i32, dpi: u32) -> i32 { ((n as i64 * dpi as i64 + 48) / 96) as i32 }
+/// Content metrics (not window coordinates/system DPI) follow the configured
+/// launcher text scale. Margins/gaps still use measured monitor DPI only.
+fn text_dip(n:i32,dpi:u32,percent:u16)->i32 {
+    ((n as i64*dpi as i64*percent as i64+4800)/9600).clamp(1,i32::MAX as i64) as i32
+}
+unsafe fn text_scale(hwnd:HWND)->u16 {
+    let theme=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const Theme;
+    if theme.is_null(){100}else{(*theme).text_scale}
+}
 
 unsafe fn layout(hwnd: HWND) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut r);
     let dpi = GetDpiForWindow(hwnd).max(96);
+    let percent=text_scale(hwnd);
     let gap = dip(16, dpi);
     let width = (r.right - gap * 2).max(1);
-    let line = dip(24, dpi);
-    let edit_h = dip(32, dpi);
+    let line = text_dip(24,dpi,percent);
+    let edit_h = text_dip(32,dpi,percent);
     let y = gap + line + edit_h + dip(10,dpi);
-    let footer_h = dip(40,dpi);
+    let footer_h = text_dip(44,dpi,percent);
     let footer_y = (r.bottom - footer_h - gap).max(y);
     let slots = [
         (LABEL, gap, line), (EDIT, gap + line, edit_h),
@@ -211,11 +222,11 @@ unsafe fn layout(hwnd: HWND) {
     ];
     for (id, y, h) in slots {
         let control = GetDlgItem(hwnd,id);
-        if !control.is_null() { MoveWindow(control,gap,y,if id == LABEL { (width-dip(72,dpi)).max(1) } else { width },h,1); }
+        if !control.is_null() { MoveWindow(control,gap,y,if id == LABEL { (width-text_dip(72,dpi,percent)).max(1) } else { width },h,1); }
     }
     let close = GetDlgItem(hwnd,CLOSE);
     if !close.is_null() {
-        let w = dip(66,dpi).min(width);
+        let w = text_dip(66,dpi,percent).min(width);
         MoveWindow(close,gap+width-w,gap,w,line,1);
     }
 }
@@ -241,6 +252,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 }
             }
             if id == CLOSE && event == BN_CLICKED as u16 { PostMessageW(hwnd,WM_CLOSE,0,0); }
+            if id == grid_ui::MANAGE_ID && event == BN_CLICKED as u16 && l as HWND==GetDlgItem(hwnd,grid_ui::MANAGE_ID) {
+                PostMessageW(hwnd,grid_ui::MANAGE,0,l);
+            }
             if id == grid_ui::PIN_ID && event == BN_CLICKED as u16 && l as HWND==GetDlgItem(hwnd,grid_ui::PIN_ID) {
                 let token=GetWindowLongPtrW(l as HWND,GWLP_USERDATA);
                 if token>0 {PostMessageW(hwnd,grid_ui::PIN,token as WPARAM,l);}
@@ -249,7 +263,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_MEASUREITEM if w as i32 == LIST => {
             let measure = &mut *(l as *mut MEASUREITEMSTRUCT);
-            measure.itemHeight = dip(32, GetDpiForWindow(hwnd).max(96)) as u32;
+            measure.itemHeight = text_dip(32,GetDpiForWindow(hwnd).max(96),text_scale(hwnd)) as u32;
             return 1;
         }
         WM_DRAWITEM if w as i32 == LIST && !theme.is_null() => {
@@ -385,20 +399,42 @@ struct Font(HFONT);
 impl Drop for Font {
     fn drop(&mut self) { if !self.0.is_null() { unsafe { DeleteObject(self.0); } } }
 }
-unsafe fn scale_font(hwnd: HWND, controls: &[HWND]) -> Font {
-    let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
-    metrics.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
-    let font = if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, metrics.cbSize,
-            (&mut metrics as *mut NONCLIENTMETRICSW).cast(), 0, GetDpiForWindow(hwnd).max(96)) != 0 {
-        CreateFontIndirectW(&metrics.lfMessageFont)
-    } else { null_mut() };
-    let borrowed = if font.is_null() { GetStockObject(DEFAULT_GUI_FONT) } else { font };
-    for &child in controls { SendMessageW(child,WM_SETFONT,borrowed as WPARAM,1); }
+unsafe fn scale_font(hwnd:HWND,controls:&[HWND],cfg:&hoek_config::LauncherConfig)->Result<Font,String> {
+    let mut metrics:NONCLIENTMETRICSW=std::mem::zeroed();
+    metrics.cbSize=std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+    let dpi=GetDpiForWindow(hwnd).max(96);
+    let mut logical=if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS,metrics.cbSize,
+            (&mut metrics as *mut NONCLIENTMETRICSW).cast(),0,dpi)!=0 {
+        metrics.lfMessageFont
+    }else if SystemParametersInfoW(SPI_GETNONCLIENTMETRICS,metrics.cbSize,
+            (&mut metrics as *mut NONCLIENTMETRICSW).cast(),0)!=0 {
+        // This older API reports system-DPI metrics; map once to target DPI.
+        let mut logical=metrics.lfMessageFont;
+        let base=GetDpiForSystem().max(96) as i64;
+        let px=logical.lfHeight as i64;
+        let magnitude=(px.abs()*dpi as i64+base/2)/base;
+        logical.lfHeight=(if px<0{-magnitude}else{magnitude}) as i32;
+        logical
+    }else{
+        let mut logical:LOGFONTW=std::mem::zeroed();
+        logical.lfHeight=-dip(12,dpi);
+        logical.lfWeight=FW_NORMAL as i32;
+        let face=wide("Segoe UI");
+        logical.lfFaceName[..face.len()].copy_from_slice(&face);
+        logical
+    };
+    if logical.lfHeight==0{logical.lfHeight=-dip(12,dpi);}
+    // The configuration helper applies user percent exactly once to the
+    // already monitor-DPI-resolved signed LOGFONT height.
+    logical.lfHeight=cfg.scale_font_height(logical.lfHeight).map_err(|e|e.to_string())?;
+    let font=CreateFontIndirectW(&logical);
+    if font.is_null(){return Err("Cannot allocate the configured launcher font.".into());}
+    for &child in controls{SendMessageW(child,WM_SETFONT,font as WPARAM,1);}
     let list=GetDlgItem(hwnd,LIST);
-    if !list.is_null() {
-        SendMessageW(list,LB_SETITEMHEIGHT,0,dip(32, GetDpiForWindow(hwnd).max(96)) as isize);
+    if !list.is_null(){
+        SendMessageW(list,LB_SETITEMHEIGHT,0,text_dip(32,dpi,cfg.text_scale_percent) as isize);
     }
-    Font(font)
+    Ok(Font(font))
 }
 
 struct Window(HWND);
@@ -456,7 +492,8 @@ pub fn run() -> Result<(),String> {
         };
         let a = cfg.appearance;
         let theme = Theme { bg: color(a.background), fg: color(a.foreground),
-            muted: color(a.muted), accent: color(a.accent), brush: CreateSolidBrush(color(a.background)),
+            muted: color(a.muted), accent: color(a.accent), text_scale:cfg.launcher.text_scale_percent,
+            brush: CreateSolidBrush(color(a.background)),
             accent_brush: CreateSolidBrush(color(a.accent)),
             selection_brush: CreateSolidBrush(blend(color(a.background),color(a.accent))) };
         if theme.brush.is_null() || theme.accent_brush.is_null() || theme.selection_brush.is_null() { return Err("Cannot allocate the window background".into()); }
@@ -481,8 +518,13 @@ pub fn run() -> Result<(),String> {
         let mut _font; // Dropped after HWND and its child controls.
         let _window = Window(h);
         let dpi = GetDpiForWindow(h).max(96);
-        let width = dip(744, dpi).min(r.right-r.left);
-        let height = dip(560, dpi).min(r.bottom-r.top);
+        let extra=(cfg.launcher.text_scale_percent.saturating_sub(100) as i32)*2;
+        let width=dip(744+extra,dpi).min(r.right-r.left);
+        let height=dip(560+extra,dpi).min(r.bottom-r.top);
+        if width<text_dip(220,dpi,cfg.launcher.text_scale_percent)
+            || height<text_dip(180,dpi,cfg.launcher.text_scale_percent) {
+            return Err("Work area is too small at the selected launcher text scale. Choose a lower scale in Hoek Settings.".into());
+        }
         if SetWindowPos(h, null_mut(), r.left + (r.right-r.left-width)/2,
             r.top+(r.bottom-r.top-height)/2, width, height,
             SWP_NOZORDER | SWP_NOACTIVATE) == 0 {
@@ -497,11 +539,11 @@ pub fn run() -> Result<(),String> {
         let footer = control(h,"STATIC","Reading Start Menu…",FOOTER,0)?;
         let close = control(h,"BUTTON","Close",CLOSE,WS_TABSTOP | BS_PUSHBUTTON as u32)?;
         let controls = [label,edit,list,footer,close];
-        _font = scale_font(h,&controls);
+        _font = scale_font(h,&controls,&cfg.launcher)?;
         SendMessageW(edit,0x00c5,256,0); // EM_SETLIMITTEXT; guaranteed NUL-terminated buffer on read.
         SendMessageW(edit,0x1501,0,wide("Search applications").as_ptr() as isize); // EM_SETCUEBANNER
         layout(h);
-        let mut grid = grid_ui::GridView::create(h,list,footer,edit,&theme,cfg.launcher.max_results).ok();
+        let mut grid = grid_ui::GridView::create(h,list,footer,edit,&theme,&cfg.launcher).ok();
         if grid.is_none() {fallback_grid(&mut grid,h,list,edit);}
         ShowWindow(h,SW_SHOW);
         // Windows grants foreground rights to the launching process (e.g. the
@@ -527,7 +569,7 @@ pub fn run() -> Result<(),String> {
             if result == 0 { return Ok(()); }
             let key = if msg.message == WM_KEYDOWN { msg.wParam as u16 } else { 0 };
             if msg.hwnd == h && msg.message == DPI {
-                let new_font=scale_font(h,&controls);
+                let new_font=scale_font(h,&controls,&cfg.launcher)?;
                 layout(h);
                 if let Some(view)=grid.as_mut() {view.set_font();}
                 _font=new_font;

@@ -86,7 +86,7 @@ pub fn columns_for_width(content_width_dip: u32) -> usize {
 pub struct GridModel {
     entries: Vec<Entry>,
     items: Vec<Item>,
-    pins: BTreeSet<ShortcutId>,
+    pins: Vec<ShortcutId>,
     query: String,
     limit: usize,
     columns: usize,
@@ -100,7 +100,7 @@ impl GridModel {
                limit: usize, content_width_dip: u32) -> Self {
         let (entries, items) = catalog(roots, entries);
         let mut model = Self {
-            entries, items, pins: pins.into_iter().take(MAX_PINS).collect(),
+            entries, items, pins: ordered_unique(pins),
             query: String::new(), limit, columns: columns_for_width(content_width_dip),
             rows: Vec::new(), selected: None, preferred_column: 0,
         };
@@ -170,21 +170,32 @@ impl GridModel {
     pub fn set_pinned(&mut self, expected: &ShortcutId, pinned: bool) -> bool {
         if self.explicit_target(expected).is_none() { return false; }
         let changed = if pinned {
-            if self.pins.len() >= MAX_PINS { return false; }
-            self.pins.insert(expected.clone())
-        } else { self.pins.remove(expected) };
+            if self.pins.len() >= MAX_PINS || self.pins.contains(expected) { return false; }
+            self.pins.push(expected.clone());
+            true
+        } else if let Some(i)=self.pins.iter().position(|p|p==expected) {
+            self.pins.remove(i);true
+        } else {false};
         if changed { self.rebuild(); }
         changed
     }
     /// Serialize only root + relative shortcut IDs, never absolute command
     /// paths. Rendering/model construction itself must not write preferences.
     pub fn pins(&self) -> impl Iterator<Item=&ShortcutId> { self.pins.iter() }
+    pub fn catalog_ids(&self) -> impl Iterator<Item=&ShortcutId> { self.items.iter().map(|item|&item.id) }
+    /// Input order is explicit preference order. The caller resolves stored
+    /// IDs against the current catalog before handing them to the model.
+    pub fn set_pin_order(&mut self, pins:Vec<ShortcutId>) {
+        self.pins=ordered_unique(pins);
+        self.rebuild();
+    }
     /// Explicit removal also supports stale saved pins in a settings view,
     /// where they cannot be shown in the grid or launched.
     pub fn remove_pin(&mut self, id: &ShortcutId) -> bool {
-        let changed = self.pins.remove(id);
-        if changed { self.rebuild(); }
-        changed
+        let Some(i)=self.pins.iter().position(|p|p==id) else{return false;};
+        self.pins.remove(i);
+        self.rebuild();
+        true
     }
     pub fn navigate(&mut self, direction: Direction) -> bool {
         let Some((r,c)) = self.selected_position() else { return false; };
@@ -218,13 +229,12 @@ impl GridModel {
     fn rebuild(&mut self) {
         self.rows.clear();
         if self.query.trim().is_empty() {
-            // Search ranking provides scan-order-independent stable order.
-            // Pinned entries have their own bounded, alphabetical section and
-            // appear only once. The result limit also caps the overall grid.
-            let order = filter(&self.entries, "", self.entries.len());
-            let pinned: Vec<_> = order.iter().copied()
-                .filter(|&i| self.pins.contains(&self.items[i].id))
-                .take(self.limit).collect();
+            // Search ranking provides deterministic unpinned ordering; pinned
+            // shortcuts follow explicit user order, not alphabetical sort.
+            // Missing IDs are never synthesized into launchable cells.
+            let order=filter(&self.entries,"",self.entries.len());
+            let index:BTreeMap<&ShortcutId,usize>=self.items.iter().enumerate().map(|(i,item)|(&item.id,i)).collect();
+            let pinned:Vec<_>=self.pins.iter().filter_map(|id|index.get(id).copied()).take(self.limit).collect();
             let remaining = self.limit.saturating_sub(pinned.len());
             let mut groups = BTreeMap::<(String,String),Vec<usize>>::new();
             for i in order.into_iter().filter(|&i| !self.pins.contains(&self.items[i].id)).take(remaining) {
@@ -252,6 +262,11 @@ impl GridModel {
             self.select_position(0,0,true);
         }
     }
+}
+
+fn ordered_unique(ids:Vec<ShortcutId>)->Vec<ShortcutId> {
+    let mut seen=BTreeSet::new();
+    ids.into_iter().filter(|id|seen.insert(id.clone())).take(MAX_PINS).collect()
 }
 
 fn catalog(roots: &[MenuDirectory], entries: Vec<Entry>) -> (Vec<Entry>,Vec<Item>) {
@@ -415,6 +430,20 @@ mod tests {
         roots.push(MenuDirectory{root:MenuRoot::User,directory:root_path().with_file_name("Ambiguous")});
         let m=GridModel::new(&roots,vec![app("A","G")],vec![],10,500);
         assert!(m.rows().is_empty());
+    }
+    #[test]
+    fn pinned_section_preserves_exact_user_order(){
+        let a=id("A","G");let b=id("B","G");let c=id("C","G");
+        let mut m=GridModel::new(&roots(),vec![app("A","G"),app("B","G"),app("C","G")],
+            vec![c.clone(),a.clone(),c.clone(),b.clone()],20,500);
+        assert_eq!(labels(&m),["C","A","B"]);
+        assert_eq!(m.pins().cloned().collect::<Vec<_>>(),[c.clone(),a.clone(),b.clone()]);
+        m.select(&a);
+        m.set_pin_order(vec![b,c,a.clone()]);
+        assert_eq!(labels(&m),["B","C","A"]);
+        assert_eq!(m.selected_id(),Some(&a));
+        m.set_query("A");
+        assert_eq!(labels(&m),["A"]);
     }
     #[test]
     fn bounded_grid_prioritizes_explicit_pins_without_duplicates() {

@@ -52,6 +52,7 @@ wallpaper = "keep" # keep | graphite | amber | monolith; bundled artwork, restor
 
 [launcher]
 max_results = 8
+text_scale_percent = 100 # Additional launcher font scale (100..200; compatible renderer required).
 
 [terminal]
 suggest_install = true # At most once/session after native fallback; no install without consent.

@@ -1,7 +1,10 @@
 //! Native grid presentation for future 0.2.1. Parent owns Start Menu scan,
 //! launch validation, singleton, foreground policy and fallback list.
 //! This module never executes or writes anything.
-use super::{control, dip, high_contrast, text, wide, Theme};
+use super::{control,dip,high_contrast,text,text_dip,wide,Theme};
+use crate::pin_store::{LiveCatalog,PinBook,PinId,PinStore};
+#[path="pin_dialog.rs"]
+mod pin_dialog;
 use crate::grid_model::{Direction, GridModel, MenuDirectory, Section, ShortcutId};
 use crate::search::Entry;
 use std::ptr::{null, null_mut};
@@ -13,13 +16,15 @@ use windows_sys::Win32::{
 
 const VIEW_CLASS: &str = "HoekLauncherGridViewport";
 const SELECTED_PROP: &str = "Hoek.GridSelected";
-pub(super) const PIN_ID: i32 = 106;
+pub(super) const PIN_ID: i32=106;
+pub(super) const MANAGE_ID:i32=109;
 const VIEW_ID: i32 = 107;
 const FIRST_TILE_ID: i32 = 2000;
 const LAST_TILE_ID: i32 = FIRST_TILE_ID+63;
 pub(super) const RESIZE: u32 = WM_APP + 20;
 pub(super) const RESTYLE: u32 = WM_APP + 21;
-pub(super) const PIN: u32 = WM_APP + 22;
+pub(super) const PIN:u32=WM_APP+22;
+pub(super) const MANAGE:u32=WM_APP+26;
 const OPEN: u32 = WM_APP + 23;
 const FOCUS: u32 = WM_APP + 24;
 const SCROLL: u32 = WM_APP + 25;
@@ -46,10 +51,16 @@ pub(super) struct GridView {
     parent: HWND,
     view: HWND,
     pin: HWND,
+    manage:HWND,
     list: HWND,
     footer: HWND,
     edit: HWND,
     model: Option<GridModel>,
+    theme:*const Theme,
+    config:hoek_config::LauncherConfig,
+    store:Option<PinStore>,
+    book:PinBook,
+    pin_notice:String,
     tiles: Vec<Tile>,
     headings: Vec<Heading>,
     next_token: usize,
@@ -169,7 +180,7 @@ unsafe extern "system" fn viewport(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESUL
 }
 
 impl GridView {
-    pub(super) unsafe fn create(parent:HWND,list:HWND,footer:HWND,edit:HWND,theme:&Theme,limit:usize)->Result<Self,String> {
+    pub(super) unsafe fn create(parent:HWND,list:HWND,footer:HWND,edit:HWND,theme:&Theme,config:&hoek_config::LauncherConfig)->Result<Self,String> {
         let hinst=GetModuleHandleW(null());
         let class=wide(VIEW_CLASS);
         let wc=WNDCLASSW{lpfnWndProc:Some(viewport),hInstance:hinst,lpszClassName:class.as_ptr(),
@@ -181,13 +192,23 @@ impl GridView {
             WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS|WS_VSCROLL,0,0,1,1,parent,
             VIEW_ID as usize as HMENU,hinst,(theme as *const Theme).cast());
         if view.is_null() { return Err("Could not create grid viewport.".into()); }
-        let pin=match control(parent,"BUTTON","Pin for now",PIN_ID,WS_TABSTOP|BS_PUSHBUTTON as u32) {
+        let pin=match control(parent,"BUTTON","Pin",PIN_ID,WS_TABSTOP|BS_PUSHBUTTON as u32) {
             Ok(pin)=>pin,
             Err(e)=>{DestroyWindow(view); return Err(e);}
         };
-        let mut grid=Self{parent,view,pin,list,footer,edit,model:None,tiles:Vec::new(),headings:Vec::new(),
-            next_token:1,scroll:0,content_height:0,row_step:1,wheel:0,limit:limit.clamp(1,64)};
-        EnableWindow(pin,0);
+        let manage=match control(parent,"BUTTON","Pins…",MANAGE_ID,WS_TABSTOP|BS_PUSHBUTTON as u32){
+            Ok(h)=>h,
+            Err(e)=>{DestroyWindow(pin);DestroyWindow(view);return Err(e);}
+        };
+        // Open only: no directory/file/lock creation on launcher startup.
+        let (store,book,pin_notice)=match PinStore::open_default(){
+            Ok(store)=>{let book=store.book().clone();(Some(store),book,String::new())}
+            Err(e)=>(None,PinBook::default(),e.to_string()),
+        };
+        let mut grid=Self{parent,view,pin,manage,list,footer,edit,model:None,theme,config:config.clone(),
+            store,book,pin_notice,tiles:Vec::new(),headings:Vec::new(),
+            next_token:1,scroll:0,content_height:0,row_step:1,wheel:0,limit:config.max_results.clamp(1,64)};
+        EnableWindow(pin,0);EnableWindow(manage,0);
         grid.set_font();
         grid.reposition()?;
         ShowWindow(list,SW_HIDE);
@@ -203,6 +224,11 @@ impl GridView {
         }
         model.set_query(query);
         self.model=Some(model);
+        self.sync_order();
+        // Initial selection follows the first shown (possibly pinned) app;
+        // later rebuilds retain the exact selected identity.
+        if let Some(model)=self.model.as_mut(){model.navigate(Direction::Home);}
+        EnableWindow(self.manage,1);
         self.rebuild(false)
     }
 
@@ -213,13 +239,88 @@ impl GridView {
     }
 
     unsafe fn content_dips(&self)->u32 {
-        ((rect(self.view).right.max(1) as u64*96)/dpi(self.parent) as u64).min(u32::MAX as u64) as u32
+        // Model columns have a minimum logical cell width. Increase the
+        // physical cell size with text scale so labels fit; keep gaps at DPI.
+        ((rect(self.view).right.max(1) as u64*96*100)
+            /(dpi(self.parent) as u64*self.config.text_scale_percent as u64))
+            .min(u32::MAX as u64) as u32
+    }
+
+    fn sync_order(&mut self){
+        if let Some(model)=self.model.as_mut(){
+            let ids={
+                let live=LiveCatalog::new(model.catalog_ids());
+                self.book.pins().iter().filter_map(|pin|live.resolve(pin).cloned()).collect::<Vec<_>>()
+            };
+            model.set_pin_order(ids);
+        }
+    }
+
+    unsafe fn commit_book(&mut self,desired:PinBook)->Result<(),String>{
+        if self.book==desired{return Ok(());}
+        if let Some(store)=self.store.as_mut(){
+            if let Err(e)=store.apply(desired.clone()){
+                // Do not retry, merge, or claim durability after a conflict or
+                // ambiguous write. The explicit preference is kept only in the
+                // current launcher; other saved revisions are left untouched.
+                let message=format!("Saved pins could not be verified: {e}\n\nThe requested change will be shown this session only. Reopen Hoek to reload saved pins.");
+                MessageBoxW(self.parent,wide(&message).as_ptr(),wide("Hoek pins").as_ptr(),MB_OK|MB_ICONWARNING);
+                self.pin_notice=e.to_string();
+                self.store=None;
+            }
+        }
+        self.book=desired;
+        self.sync_order();
+        self.rebuild(false)
+    }
+
+    unsafe fn toggle_pin(&mut self)->Result<(),String>{
+        let Some(model)=self.model.as_ref() else{return Ok(());};
+        let Some(id)=model.selected_id() else{return Ok(());};
+        let mut desired=self.book.clone();
+        let change=(||{
+            let key=PinId::from_shortcut(id)?;
+            if desired.pins().contains(&key){Ok(desired.remove(&key))}
+            else{desired.pin_live(id,&LiveCatalog::new(model.catalog_ids()))}
+        })();
+        match change{
+            Ok(true)=>self.commit_book(desired),
+            Ok(false)=>Ok(()),
+            Err(e)=>{
+                MessageBoxW(self.parent,wide(e.to_string()).as_ptr(),wide("Hoek pins").as_ptr(),MB_OK|MB_ICONWARNING);
+                Ok(())
+            }
+        }
+    }
+
+    unsafe fn manage_pins(&mut self)->Result<(),String>{
+        let Some(model)=self.model.as_ref() else{return Ok(());};
+        let mode=if self.store.is_some(){"Saved locally on explicit Apply."}else{"Session only; saved pins unavailable."};
+        // Opening the editor is read-only. Stale entries are shown as missing
+        // and can be removed or reordered without ever becoming launch targets.
+        if self.store.is_none()&&!self.pin_notice.is_empty(){
+            let msg=format!("Saved pin storage unavailable:\n{}\n\nYou can still manage session-only pins.",self.pin_notice);
+            MessageBoxW(self.parent,wide(msg).as_ptr(),wide("Hoek pins").as_ptr(),MB_OK|MB_ICONINFORMATION);
+        }
+        let edited={
+            let live=LiveCatalog::new(model.catalog_ids());
+            pin_dialog::edit(self.parent,&*self.theme,&self.config,self.book.clone(),&live,mode)
+        };
+        match edited{
+            Ok(Some(desired))=>self.commit_book(desired),
+            Ok(None)=>Ok(()),
+            Err(e)=>{
+                MessageBoxW(self.parent,wide(e).as_ptr(),wide("Hoek pins").as_ptr(),MB_OK|MB_ICONWARNING);
+                Ok(())
+            }
+        }
     }
 
     pub(super) unsafe fn set_font(&self) {
         let font=SendMessageW(self.edit,WM_GETFONT,0,0);
         if font==0 {return;}
         SendMessageW(self.pin,WM_SETFONT,font as WPARAM,1);
+        SendMessageW(self.manage,WM_SETFONT,font as WPARAM,1);
         for tile in &self.tiles { SendMessageW(tile.hwnd,WM_SETFONT,font as WPARAM,1); }
         for heading in &self.headings { SendMessageW(heading.hwnd,WM_SETFONT,font as WPARAM,1); }
     }
@@ -230,11 +331,16 @@ impl GridView {
         let r=parent_rect(self.list,self.parent);
         let f=parent_rect(self.footer,self.parent);
         let scale=dpi(self.parent);
-        let pin_w=dip(112,scale).min((r.right-r.left)/2).max(1);
-        let footer_w=(r.right-r.left-pin_w-dip(8,scale)).max(1);
-        if MoveWindow(self.view,r.left,r.top,(r.right-r.left).max(1),(r.bottom-r.top).max(1),1)==0
+        let percent=self.config.text_scale_percent;
+        let width=(r.right-r.left).max(1);
+        let button_w=text_dip(88,scale,percent).min(width/4).max(1);
+        let gap=dip(8,scale);
+        let button_h=text_dip(30,scale,percent).min((f.bottom-f.top).max(1));
+        let footer_w=(width-button_w*2-gap*2).max(1);
+        if MoveWindow(self.view,r.left,r.top,width,(r.bottom-r.top).max(1),1)==0
             || MoveWindow(self.footer,r.left,f.top,footer_w,(f.bottom-f.top).max(1),1)==0
-            || MoveWindow(self.pin,r.right-pin_w,f.top,pin_w,dip(28,scale).min((f.bottom-f.top).max(1)),1)==0 {
+            || MoveWindow(self.pin,r.right-button_w*2-gap,f.top,button_w,button_h,1)==0
+            || MoveWindow(self.manage,r.right-button_w,f.top,button_w,button_h,1)==0 {
             return Err("Grid layout failed.".into());
         }
         let width=self.content_dips();
@@ -270,9 +376,9 @@ impl GridView {
         let width=rect(self.view).right.max(1);
         let columns=model.columns() as i32;
         let gap=dip(GAP,scale);
-        let heading_h=dip(HEADING,scale);
+        let heading_h=text_dip(HEADING,scale,self.config.text_scale_percent);
         let available=(width-gap*(columns-1)).max(columns);
-        if width<dip(64,scale) {return Err("Grid viewport is too narrow.".into());}
+        if width<text_dip(64,scale,self.config.text_scale_percent) {return Err("Grid viewport is too narrow.".into());}
         // Near-square angular tiles. Pixel rounding changes widths by at
         // most one pixel, never by an entire DIP column.
         let tile_h=(available/columns).max(1);
@@ -360,10 +466,13 @@ impl GridView {
         let pin_token=self.selected_tile().map(|tile|tile.token).unwrap_or(0);
         SetWindowLongPtrW(self.pin,GWLP_USERDATA,pin_token as isize);
         EnableWindow(self.pin,selected.is_some() as BOOL);
-        SetWindowTextW(self.pin,wide(if pin{"Unpin"}else{"Pin for now"}).as_ptr());
-        let status=if self.model.is_none() {"Reading Start Menu…".into()}
-            else if self.tiles.is_empty() {"No matches. Escape to close.".into()}
-            else {format!("{} apps · arrows select · Enter open\nPins last until this launcher closes.",self.tiles.len())};
+        SetWindowTextW(self.pin,wide(if pin{"Unpin"}else{"Pin"}).as_ptr());
+        let mode=if self.store.is_some(){"Pins saved locally."}else{"Pins session only."};
+        let missing=self.book.pins().len().saturating_sub(self.model.as_ref().map(|m|m.pins().count()).unwrap_or(0));
+        let pins_status=if missing>0{format!("{mode} {missing} missing → Pins…")}else{mode.into()};
+        let status=if self.model.is_none(){"Reading Start Menu…".into()}
+            else if self.tiles.is_empty(){format!("No matches. Esc closes.\n{pins_status}")}
+            else{format!("{} apps · Enter open · Esc close\n{pins_status}",self.tiles.len())};
         SetWindowTextW(self.footer,wide(status).as_ptr());
         if reveal {
             if let Some(tile)=self.selected_tile() {
@@ -409,6 +518,7 @@ impl GridView {
                 RESTYLE=>{
                     InvalidateRect(self.view,null(),1);
                     InvalidateRect(self.pin,null(),1);
+                    InvalidateRect(self.manage,null(),1);
                     for tile in &self.tiles {InvalidateRect(tile.hwnd,null(),1);}
                     for heading in &self.headings {InvalidateRect(heading.hwnd,null(),1);}
                     return Ok(Action::Handled);
@@ -435,11 +545,12 @@ impl GridView {
                     if msg.lParam as HWND!=self.pin || self.selected_tile().map(|tile|tile.token)!=Some(msg.wParam) {
                         return Ok(Action::Handled);
                     }
-                    if let Some(model)=self.model.as_mut() {
-                        if let Some(id)=model.selected_id().cloned() {
-                            let pinned=model.pins().any(|p|p==&id);
-                            if model.set_pinned(&id,!pinned) {self.rebuild(false)?;}
-                        }
+                    self.toggle_pin()?;
+                    return Ok(Action::Handled);
+                }
+                MANAGE=>{
+                    if msg.lParam as HWND==self.manage && IsWindowEnabled(self.manage)!=0{
+                        self.manage_pins()?;
                     }
                     return Ok(Action::Handled);
                 }
@@ -466,6 +577,7 @@ impl GridView {
             let mut order=vec![self.edit];
             if let Some(tile)=self.selected_tile(){order.push(tile.hwnd);}
             if IsWindowEnabled(self.pin)!=0 {order.push(self.pin);}
+            if IsWindowEnabled(self.manage)!=0{order.push(self.manage);}
             order.push(close);
             let current=order.iter().position(|&h|h==focus).unwrap_or(0);
             let next=if backwards{(current+order.len()-1)%order.len()}else{(current+1)%order.len()};
@@ -476,6 +588,10 @@ impl GridView {
             return Ok(Action::Handled); // no repeated launch/pin while Enter is held
         }
         if key==VK_RETURN && msg.hwnd==close {return Ok(Action::Close);}
+        if key==VK_RETURN && msg.hwnd==self.manage && IsWindowEnabled(self.manage)!=0{
+            PostMessageW(self.parent,MANAGE,0,self.manage as LPARAM);
+            return Ok(Action::Handled);
+        }
         if key==VK_RETURN && msg.hwnd==self.pin && IsWindowEnabled(self.pin)!=0 {
             let token=GetWindowLongPtrW(self.pin,GWLP_USERDATA);
             if token>0 {PostMessageW(self.parent,PIN,token as WPARAM,self.pin as LPARAM);}
@@ -529,6 +645,7 @@ impl Drop for GridView {
         unsafe {
             self.clear_controls();
             if IsWindow(self.pin)!=0 {DestroyWindow(self.pin);}
+            if IsWindow(self.manage)!=0 {DestroyWindow(self.manage);}
             if IsWindow(self.view)!=0 {DestroyWindow(self.view);}
         }
     }

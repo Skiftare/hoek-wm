@@ -676,3 +676,38 @@ fn programmatic_theme_refresh_is_pure_and_invalid_selection_does_not_mutate_effe
     assert_eq!(c.appearance,before);
     assert!(c.validate().is_err());
 }
+
+#[test]
+fn launcher_text_scale_default_legacy_and_bounds() {
+    assert_eq!(Config::default().launcher.text_scale_percent,100);
+    let old=Config::from_toml("[launcher]\nmax_results=11").unwrap();
+    assert_eq!(old.launcher.max_results,11);
+    assert_eq!(old.launcher.text_scale_percent,100);
+    for percent in [100,125,175,200] {
+        let c=Config::from_toml(&format!("[launcher]\nmax_results=8\ntext_scale_percent={percent}")).unwrap();
+        assert_eq!(c.launcher.text_scale_percent,percent);
+        assert!(c.validate().is_ok());
+    }
+    for value in ["0","99","201","-1","65536","'150'","150.5","true"] {
+        let c=Config::from_toml(&format!("[launcher]\ntext_scale_percent={value}"));
+        assert!(c.is_err(),"invalid text scale accepted: {value}");
+    }
+}
+
+#[test]
+fn font_height_scale_applies_once_after_dpi_and_preserves_sign() {
+    let c=Config::from_toml("[launcher]\ntext_scale_percent=150").unwrap();
+    for (base, expected) in [(0,0),(-20,-30),(20,30),(-17,-26),(17,26),(-1,-2),(1,2)] {
+        assert_eq!(c.launcher.scale_font_height(base).unwrap(),expected);
+    }
+    // Existing DPI-derived height must not be subjected to another DPI factor.
+    let c=Config::from_toml("[launcher]\ntext_scale_percent=200").unwrap();
+    assert_eq!(c.launcher.scale_font_height(-24).unwrap(),-48);
+    assert!(c.launcher.scale_font_height(i32::MAX).is_err());
+    assert!(c.launcher.scale_font_height(i32::MIN).is_err());
+    let identity=LauncherConfig::default();
+    assert_eq!(identity.scale_font_height(i32::MIN).unwrap(),i32::MIN);
+    assert_eq!(identity.scale_font_height(i32::MAX).unwrap(),i32::MAX);
+    let invalid=LauncherConfig{ text_scale_percent:99, ..LauncherConfig::default() };
+    assert!(invalid.scale_font_height(-20).is_err());
+}
