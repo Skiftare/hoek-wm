@@ -48,8 +48,12 @@ The last completed 0.5.2 code commit
 follow-up `b1e7b39db1fe31c27da92ad9c9f9ebcb4170af3a` (CI 52167544283) both
 passed **397 Linux / 429 Windows tests**, release-profile source compile
 checking and source-only packaging refusal. Rust source was unchanged in
-that doc/fixture follow-up; no lab script was executed. This is a prior
-baseline, not a test result for 0.5.3.
+that doc/fixture follow-up; no lab script was executed. This was the prior baseline. The 0.5.3 reliability baseline and modal focus
+follow-up each passed 405 Linux/439 Windows tests. The final test-only
+checkpoint `301de7cda77791984168aaf86e051b4a3ed91758` (CI 52170323107) passed
+**417 Linux / 451 Windows tests**, all 12 new bounded stress tests, and
+release-profile source compile-check. These are source/test results, not
+native reliability or lab proof. See [final evidence](FINAL_SOURCE_CHECKPOINT.md).
 
 Keep the [consolidated lab evidence matrix](LAB_READINESS.md) and detailed
 [desktop acceptance](DAILY_DRIVER_ACCEPTANCE.md) /

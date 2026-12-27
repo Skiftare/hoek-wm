@@ -21,6 +21,7 @@ source branch.
 | 0.5.0 experimental 3.x sources | Exact `1740467aa6dc6dd7877d73c8f099aac058e35c70`, CI 52165470633, 377 Linux/406 Windows tests, fixed-widget paint source and pure page/publisher tests. No real panel rendering or endpoint exercised. |
 | 0.5.1 source preferences | Exact `db5c5ae96a4e5c77dff171233aecaa06c6d5beab`, CI 52166207592, 388 Linux/417 Windows tests, including built-in widget configuration/consumer geometry. Release-profile source compile check passed. No installer, native GUI or AV result. |
 | 0.5.2 typed widgets/recovery source | Exact `9c3cadb64b1e60e0bf017339591ea5b24b0cf603`, CI 52167036682, 397 Linux/429 Windows tests. Typed editor/modal helper and recovery codec/evidence tests pass, including ambiguous/unknown observations retained; release-profile source compile-check passed. No actual GUI or native restoration/AV result. |
+| 0.5.3 final reliability and stress source | Exact `301de7cda77791984168aaf86e051b4a3ed91758`, CI 52170323107, 417 Linux/451 Windows tests and release-profile source check. All 12 added test-only stress fixtures pass, no production changes from modal-green predecessor. See [final source evidence](FINAL_SOURCE_CHECKPOINT.md). No native GUI, servicing lab or AV result. |
 | Separate future models | Prototype branch exact `f2a3c474f7194a3fb4fb4ef68ebfd0df950336b4`, CI 52163578606, 117 pure tests and MSVC maintenance harness compile/link only. Native lock lab fixtures were not executed. |
 
 The only numerical [performance baseline](PERFORMANCE_BASELINE.md) is a
