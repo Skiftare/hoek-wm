@@ -1,0 +1,212 @@
+name: Hoek candidate Defender review
+on:
+  push:
+    branches: ['security-scan/v0.1.3-rc.1']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  scan:
+    # Hosted images differ: do not infer working Defender from the OS label.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    if: github.repository == 'Skiftare/hoek-wm' && github.ref == 'refs/heads/security-scan/v0.1.3-rc.1'
+    steps:
+      - name: Verify the exact candidate using active Defender; never launch it
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_RUN: '52146687338'
+          EXPECTED_COMMIT: '86537c99a4c0fd416595554df2107db9032ce609'
+          EXPECTED_ARTIFACT_ID: '17991176527'
+          EXPECTED_ARTIFACT_SHA: '0ae98740b08e3c10b48491cfd738098852f32abd771f6deb25de804b2cb181a5'
+          EXPECTED_SETUP_SHA: 'a09cdcaf54b2725ea97e4cb52f789abf430ef55dded3f9ea073d823126e6ba87'
+          EXPECTED_ZIP_SHA: '325c8d1ed99d41d6985b5846d2166ba746439c5cbd65d9c8009e37e1c7c6a263'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'hoek-av-review-exact'
+          $log = 'Microsoft-Windows-Windows Defender/Operational'
+          $began = Get-Date
+          if (Test-Path -LiteralPath $stage) { throw 'Existing staging path; refuse to inspect it.' }
+
+          function Confirm-DefenderReady {
+              $s = Get-MpComputerStatus -ErrorAction Stop
+              $p = Get-MpPreference -ErrorAction Stop
+              Write-Host ('Defender AV={0}, Service={1}, RealTime={2}, Mode={3}, Engine={4}, Signature={5}, Updated={6}' -f $s.AntivirusEnabled,$s.AMServiceEnabled,$s.RealTimeProtectionEnabled,$s.AMRunningMode,$s.AMEngineVersion,$s.AntivirusSignatureVersion,$s.AntivirusSignatureLastUpdated)
+              foreach ($property in 'ExclusionPath','ExclusionExtension','ExclusionProcess','DisableArchiveScanning','SubmitSamplesConsent','ThreatIDDefaultAction_Ids') {
+                  if ($null -eq $p.PSObject.Properties[$property]) { throw "INCONCLUSIVE: unavailable Defender preference $property." }
+              }
+              $hidden = $p.PSObject.Properties['HideExclusionsFromLocalAdmins']
+              if ($null -ne $hidden -and $hidden.Value -eq $true) {
+                  throw 'INCONCLUSIVE: exclusions hidden from local administrator.'
+              }
+              $pathExclusions = @($p.ExclusionPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+              $extensionExclusions = @($p.ExclusionExtension | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+              $processExclusions = @($p.ExclusionProcess | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+              $threatOverrides = @($p.ThreatIDDefaultAction_Ids | Where-Object { $null -ne $_ })
+              Write-Host "Custom exclusion counts path=$($pathExclusions.Count), ext=$($extensionExclusions.Count), proc=$($processExclusions.Count), threat overrides=$($threatOverrides.Count); sample policy=$($p.SubmitSamplesConsent)"
+              if ($s.AMServiceEnabled -ne $true -or $s.AntivirusEnabled -ne $true -or
+                  $s.RealTimeProtectionEnabled -ne $true -or $s.AMRunningMode -ne 'Normal' -or
+                  $s.BehaviorMonitorEnabled -ne $true -or $s.IoavProtectionEnabled -ne $true) {
+                  throw 'INCONCLUSIVE: Defender is not fully active on this runner. No candidate download.'
+              }
+              if ($p.DisableArchiveScanning -ne $false -or $pathExclusions.Count -ne 0 -or
+                  $extensionExclusions.Count -ne 0 -or $processExclusions.Count -ne 0 -or
+                  $threatOverrides.Count -ne 0) {
+                  throw 'INCONCLUSIVE: archive scanning/exclusions/overrides prevent an independent scan. Do not change settings.'
+              }
+              # The 0.1.3 sample has not been approved for third-party submission.
+              # Require pre-existing NeverSend policy; never change the setting or weaken security.
+              $consent = [string]$p.SubmitSamplesConsent
+              if ($consent -notin @('2','NeverSend')) {
+                  throw 'INCONCLUSIVE: automatic sample submission may be enabled. Stop before downloading the candidate.'
+              }
+              if ($s.DefenderSignaturesOutOfDate -ne $false -or -not $s.AntivirusSignatureLastUpdated -or
+                  ((Get-Date) - $s.AntivirusSignatureLastUpdated).TotalHours -gt 48) {
+                  throw 'INCONCLUSIVE: security intelligence is stale or unknown.'
+              }
+              $channel = Get-WinEvent -ListLog $log -ErrorAction Stop
+              if (-not $channel.IsEnabled) { throw 'INCONCLUSIVE: Defender operational event log is disabled.' }
+          }
+          function Read-Events([int[]]$Ids,[DateTime]$After) {
+              try {
+                  return @(Get-WinEvent -FilterHashtable @{LogName=$log; Id=$Ids; StartTime=$After} -ErrorAction Stop)
+              } catch {
+                  if ($_.FullyQualifiedErrorId -like '*NoMatchingEventsFound*') { return @() }
+                  throw
+              }
+          }
+          function Event-Data($event) {
+              $map = @{}
+              $xml = [xml]($event.ToXml())
+              foreach ($entry in $xml.Event.EventData.Data) {
+                  if ($entry.Name) { $map[[string]$entry.Name] = [string]$entry.'#text' }
+              }
+              return $map
+          }
+          function Assert-Hash([string]$Path,[string]$Expected) {
+              if ($Expected -notmatch '^[0-9a-f]{64}$') { throw 'Expected SHA-256 missing/invalid.' }
+              if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Candidate file missing or quarantined: $([IO.Path]::GetFileName($Path))" }
+              $h = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($h -cne $Expected) { throw "Integrity mismatch: $([IO.Path]::GetFileName($Path))" }
+              Write-Host "$([IO.Path]::GetFileName($Path)) SHA-256=$h"
+          }
+          function Extract-Exact([string]$Archive,[string]$Destination,[string[]]$Allowed) {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $z = [IO.Compression.ZipFile]::OpenRead($Archive)
+              try {
+                  if ($z.Entries.Count -ne $Allowed.Count) { throw 'Unexpected ZIP entry count.' }
+                  $seen = @{}
+                  foreach ($e in $z.Entries) {
+                      $n = $e.FullName.Replace('\','/')
+                      if ($n -cnotin $Allowed -or $seen.ContainsKey($n) -or $e.Length -gt 50MB) {
+                          throw 'Unexpected or excessive ZIP member; refuse extraction.'
+                      }
+                      $seen[$n] = $true
+                  }
+                  [IO.Compression.ZipFile]::ExtractToDirectory($Archive,$Destination)
+              } finally { $z.Dispose() }
+          }
+          function Assert-NoCandidateDetection([DateTime]$After) {
+              $events = @(Read-Events @(1116,1117,1118,1119) $After)
+              foreach ($event in $events) {
+                  $xml = $event.ToXml()
+                  if ($xml.IndexOf($stage,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                      $data = Event-Data $event
+                      Write-Host "Candidate Defender event $($event.Id): threat=$($data['Threat Name']), id=$($data['Threat ID'])"
+                      throw 'DETECTED: Microsoft Defender reported a candidate resource. Do not restore or execute.'
+                  }
+              }
+              # Other detections on a fresh VM make the test inconclusive; do not
+              # print unrelated file locations or user data.
+              if ($events.Count -ne 0) { throw 'INCONCLUSIVE: unexpected Defender threat events during isolated test.' }
+          }
+
+          try {
+              Confirm-DefenderReady
+              if ($env:EXPECTED_ARTIFACT_ID -notmatch '^[0-9]+$') { throw 'Invalid artifact ID.' }
+              $headers = @{ Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28' }
+              $api = 'https://api.github.com/repos/Skiftare/hoek-wm/actions'
+              $run = Invoke-RestMethod -Uri "$api/runs/$env:EXPECTED_RUN" -Headers $headers -ErrorAction Stop
+              if ($run.id -ne [long]$env:EXPECTED_RUN -or $run.head_sha -cne $env:EXPECTED_COMMIT -or
+                  $run.head_branch -cne 'release/v0.1.3-rc.1' -or $run.status -ne 'completed') {
+                  throw 'Unexpected source workflow provenance.'
+              }
+              $artifact = Invoke-RestMethod -Uri "$api/artifacts/$env:EXPECTED_ARTIFACT_ID" -Headers $headers -ErrorAction Stop
+              if ($artifact.name -cne 'hoek-release-assets' -or $artifact.expired -or
+                  $artifact.workflow_run.id -ne [long]$env:EXPECTED_RUN -or
+                  $artifact.workflow_run.head_sha -cne $env:EXPECTED_COMMIT -or
+                  $artifact.digest -cne "sha256:$env:EXPECTED_ARTIFACT_SHA") {
+                  throw 'Artifact ID/digest/run mismatch.'
+              }
+              New-Item -ItemType Directory -Path $stage | Out-Null
+              $outer = Join-Path $stage 'candidate-artifact.zip'
+              # No PreserveAuthorizationOnRedirect: the GitHub bearer token must
+              # not travel to a redirected signed storage URL.
+              Invoke-WebRequest -Uri "$api/artifacts/$env:EXPECTED_ARTIFACT_ID/zip" -Headers $headers -OutFile $outer -ErrorAction Stop
+              Assert-Hash $outer $env:EXPECTED_ARTIFACT_SHA
+              $payload = Join-Path $stage 'payload'
+              Extract-Exact $outer $payload @('Hoek-Setup.exe','hoek-windows-x64.zip','SHA256SUMS.txt')
+              $setup = Join-Path $payload 'Hoek-Setup.exe'
+              $zip = Join-Path $payload 'hoek-windows-x64.zip'
+              Assert-Hash $setup $env:EXPECTED_SETUP_SHA
+              Assert-Hash $zip $env:EXPECTED_ZIP_SHA
+              $expected = @("$env:EXPECTED_ZIP_SHA  hoek-windows-x64.zip","$env:EXPECTED_SETUP_SHA  Hoek-Setup.exe")
+              $sums = @(Get-Content -LiteralPath (Join-Path $payload 'SHA256SUMS.txt'))
+              if ($sums.Count -ne 2 -or @(Compare-Object $expected $sums -CaseSensitive).Count -ne 0) {
+                  throw 'Checksum file differs from expected exact pair.'
+              }
+              $expanded = Join-Path $stage 'portable'
+              Extract-Exact $zip $expanded @(
+                  'hoek-wm.exe','hoek-session.exe','hoek-panel.exe','hoek-launcher.exe','hoek-update.exe',
+                  'hoek.example.toml','README.md','ARCHITECTURE.md','docs/VALIDATION.md','docs/RELEASES.md',
+                  'docs/COMPATIBILITY.md','wallpapers/graphite.jpg','wallpapers/amber.jpg','wallpapers/monolith.jpg')
+              $portableHashes = @{}
+              foreach ($n in 'hoek-wm.exe','hoek-session.exe','hoek-panel.exe','hoek-launcher.exe','hoek-update.exe') {
+                  $portableHashes[$n] = (Get-FileHash -LiteralPath (Join-Path $expanded $n) -Algorithm SHA256).Hash.ToLowerInvariant()
+                  Write-Host "Portable $n SHA-256=$($portableHashes[$n])"
+              }
+              Assert-NoCandidateDetection $began
+              $scanStarted = Get-Date
+              Start-MpScan -ScanType CustomScan -ScanPath $stage -ErrorAction Stop
+              # Require recorded completion of the specific scan, not only cmdlet success.
+              $complete = $false
+              for ($i=0; $i -lt 60 -and -not $complete; $i++) {
+                  $events = @(Read-Events @(1000,1001,1002,1005) $scanStarted)
+                  $started = @($events | Where-Object {
+                      $_.Id -eq 1000 -and $_.ToXml().IndexOf($stage,[StringComparison]::OrdinalIgnoreCase) -ge 0
+                  })
+                  if ($started.Count -eq 1) {
+                      $scanId = (Event-Data $started[0])['Scan ID']
+                      if ([string]::IsNullOrWhiteSpace($scanId)) { throw 'INCONCLUSIVE: scan ID absent.' }
+                      $related = @($events | Where-Object { (Event-Data $_)['Scan ID'] -eq $scanId })
+                      if (@($related | Where-Object Id -in @(1002,1005)).Count -gt 0) {
+                          throw 'INCONCLUSIVE: candidate scan stopped or failed.'
+                      }
+                      $complete = @($related | Where-Object Id -eq 1001).Count -eq 1
+                      if ($complete) { Write-Host "Defender completed exact custom scan ID $scanId" }
+                  }
+                  Assert-NoCandidateDetection $began
+                  if (-not $complete) { Start-Sleep -Seconds 1 }
+              }
+              if (-not $complete) { throw 'INCONCLUSIVE: no matching completed scan event for exact staging.' }
+              Assert-NoCandidateDetection $began
+              Confirm-DefenderReady
+              Assert-Hash $outer $env:EXPECTED_ARTIFACT_SHA
+              Assert-Hash $setup $env:EXPECTED_SETUP_SHA
+              Assert-Hash $zip $env:EXPECTED_ZIP_SHA
+              foreach ($n in 'hoek-wm.exe','hoek-session.exe','hoek-panel.exe','hoek-launcher.exe','hoek-update.exe') {
+                  Assert-Hash (Join-Path $expanded $n) $portableHashes[$n]
+              }
+              Write-Host 'NO DETECTION OBSERVED during this exact local static scan; not a malware-free guarantee, cloud adjudication, Win10/11 usability test, or release approval.'
+          } finally {
+              if (Test-Path -LiteralPath $stage) {
+                  # Report relevant threat events even if the download/archive was
+                  # quarantined before the main custom scan could begin.
+                  Assert-NoCandidateDetection $began
+              }
+          }

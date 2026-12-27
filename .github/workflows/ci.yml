@@ -1,7 +1,7 @@
 name: Build and test Hoek
 on:
   push:
-    branches-ignore: ['release/**']
+    branches-ignore: ['release/**', 'security-scan/**']
   pull_request:
   workflow_dispatch:
 permissions:
