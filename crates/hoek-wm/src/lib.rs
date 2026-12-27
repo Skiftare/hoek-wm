@@ -1,0 +1,15 @@
+//! Event-driven Hoek Win32 host; the Explorer shell and DWM remain untouched.
+#[cfg(any(windows, test))]
+mod ack;
+#[cfg(any(windows, test))]
+mod viewport;
+#[cfg(windows)]
+mod manager;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod platform;
+#[cfg(windows)]
+pub fn run(with_panel:bool)->Result<(),String>{native::run(with_panel)}
+#[cfg(not(windows))]
+pub fn run(_:bool)->Result<(),String>{Err("Hoek requires Windows 10 or 11.".to_owned())}

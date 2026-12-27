@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/hoek-core","crates/hoek-config","crates/hoek-wm","crates/hoek-panel","crates/hoek-launcher","crates/hoek-update"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"

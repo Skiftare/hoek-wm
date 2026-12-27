@@ -1,0 +1,31 @@
+name: Build and test Hoek
+on:
+  push:
+    branches-ignore: ['release/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo test --workspace --locked
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - name: Build, test and package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hoek-windows-x64
+          path: |
+            dist/Hoek-Setup.exe
+            dist/hoek-windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

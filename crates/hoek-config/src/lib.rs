@@ -1,0 +1,307 @@
+//! Shared configuration: loading is read-only. User-supplied paths must exist.
+//! See `config.example.toml` for the public on-disk format.
+use serde::{de::Error as _, Deserialize, Deserializer};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub layout: LayoutConfig,
+    pub appearance: AppearanceConfig,
+    pub panel: PanelConfig,
+    pub launcher: LauncherConfig,
+    pub hotkeys: HotkeyConfig,
+    pub rules: Vec<WindowRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LayoutConfig {
+    pub gap_px: i32,
+    pub default_width_percent: u8,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self { gap_px: 8, default_width_percent: 48 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self { Self { r, g, b } }
+}
+
+impl<'de> Deserialize<'de> for Rgb {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let hex = s.strip_prefix('#').filter(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| D::Error::custom("expected a six-digit color, e.g. \"#0e1116\""))?;
+        let n = u32::from_str_radix(hex, 16).map_err(D::Error::custom)?;
+        Ok(Self::new((n >> 16) as u8, (n >> 8) as u8, n as u8))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppearanceConfig {
+    pub radius_px: u8,
+    pub background: Rgb,
+    pub foreground: Rgb,
+    pub accent: Rgb,
+    pub muted: Rgb,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self { radius_px: 0, background: Rgb::new(16, 20, 25), foreground: Rgb::new(231, 236, 240),
+               accent: Rgb::new(114, 222, 209), muted: Rgb::new(149, 160, 173) }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge { Top, Bottom }
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PanelConfig {
+    pub enabled: bool,
+    pub edge: Edge,
+    pub height_px: u16,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self { Self { enabled: true, edge: Edge::Top, height_px: 30 } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LauncherConfig {
+    pub max_results: usize,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self { Self { max_results: 8 } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotkeyConfig {
+    #[serde(rename = "mod")]
+    pub modifier: String,
+    /// Overrides, keyed by action slug. An empty string disables an optional action.
+    pub bindings: BTreeMap<String, String>,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self { Self { modifier: "Ctrl+Alt".to_owned(), bindings: BTreeMap::new() } }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowPolicy { Tile, Float, Ignore }
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowRule {
+    /// Case-insensitive basename, with an optional leading/trailing '*'.
+    pub exe: Option<String>,
+    /// Case-insensitive window class, with an optional leading/trailing '*'.
+    pub class: Option<String>,
+    pub action: WindowPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub action: String,
+    /// MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8.
+    pub modifiers: u32,
+    /// Windows virtual-key code. No keyboard hooks/Win32 dependencies in this crate.
+    pub vk: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(String);
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for ConfigError {}
+
+/// Returns None when LOCALAPPDATA is missing or empty. No directory is created.
+pub fn default_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(s).join("Hoek").join("config.toml"))
+}
+
+/// Explicit --config paths must exist; a missing default file means built-ins.
+/// Syntax and IO errors never result in rewriting the file.
+pub fn load(explicit: Option<&Path>) -> Result<Config, ConfigError> {
+    let path = explicit.map(Path::to_owned).or_else(default_path);
+    match path {
+        None => Ok(Config::default()),
+        Some(p) => load_at(&p, explicit.is_none()),
+    }
+}
+
+fn load_at(path: &Path, allow_missing: bool) -> Result<Config, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(s) => Config::from_toml(&s).map_err(|e| ConfigError(format!("{}: {e}", path.display()))),
+        Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(ConfigError(format!("{}: {e}", path.display()))),
+    }
+}
+
+fn ensure(ok: bool, message: impl Into<String>) -> Result<(), ConfigError> {
+    if ok { Ok(()) } else { Err(ConfigError(message.into())) }
+}
+
+impl Config {
+    pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(input.trim_start_matches('\u{feff}')).map_err(|e| ConfigError(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        ensure((0..=96).contains(&self.layout.gap_px), "layout.gap_px: expected 0..96")?;
+        ensure((10..=100).contains(&self.layout.default_width_percent), "layout.default_width_percent: expected 10..100")?;
+        ensure(self.appearance.radius_px <= 32, "appearance.radius_px: expected 0..32")?;
+        ensure((20..=96).contains(&self.panel.height_px), "panel.height_px: expected 20..96")?;
+        ensure((1..=64).contains(&self.launcher.max_results), "launcher.max_results: expected 1..64")?;
+        ensure(self.rules.len() <= 256, "rules: maximum 256 entries")?;
+        for (i, rule) in self.rules.iter().enumerate() {
+            ensure(rule.exe.is_some() || rule.class.is_some(), format!("rules[{i}]: specify exe and/or class"))?;
+            for (name, value) in [("exe", &rule.exe), ("class", &rule.class)] {
+                if let Some(s) = value {
+                    let interior = s.strip_prefix('*').unwrap_or(s);
+                    let interior = interior.strip_suffix('*').unwrap_or(interior);
+                    ensure(!s.trim().is_empty() && s.len() <= 256 && !interior.contains('*')
+                           && !s.chars().any(|c| c.is_control() || c == '?') && s != "**",
+                           format!("rules[{i}].{name}: expected an exact name or pattern with '*' only at the ends"))?;
+                }
+            }
+        }
+        self.bindings()?;
+        Ok(())
+    }
+
+    /// The first rule matching every supplied selector wins. No process access is performed.
+    pub fn window_policy(&self, exe: &str, class: &str) -> WindowPolicy {
+        let base = exe.rsplit(['/', '\\']).next().unwrap_or(exe).to_lowercase();
+        let class = class.to_lowercase();
+        self.rules.iter().find(|r| {
+            r.exe.as_deref().map_or(true, |s| matches_name(s, &base))
+                && r.class.as_deref().map_or(true, |s| matches_name(s, &class))
+        }).map_or(WindowPolicy::Tile, |r| r.action)
+    }
+
+    pub fn bindings(&self) -> Result<Vec<Binding>, ConfigError> {
+        let modifier = parse_modifiers(&self.hotkeys.modifier).map_err(|e| ConfigError(format!("hotkeys.mod: {e}")))?;
+        let mut map = default_bindings();
+        for (action, chord) in &self.hotkeys.bindings {
+            ensure(map.contains_key(action), format!("hotkeys.bindings: unknown action '{action}'"))?;
+            map.insert(action.clone(), chord.clone());
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (action, chord) in map {
+            if chord.trim().is_empty() {
+                ensure(action != "quit", "hotkeys.bindings.quit: choose a quit chord; it cannot be disabled")?;
+                continue;
+            }
+            let (mods, vk) = parse_chord(&chord, modifier)
+                .map_err(|e| ConfigError(format!("hotkeys.bindings.{action}: {e}")))?;
+            ensure(seen.insert((mods, vk)), format!("hotkeys.bindings.{action}: duplicate chord '{chord}'"))?;
+            out.push(Binding { action, modifiers: mods, vk });
+        }
+        Ok(out)
+    }
+}
+
+fn matches_name(pattern: &str, lowercase_name: &str) -> bool {
+    let p = pattern.to_lowercase();
+    let core = p.trim_matches('*');
+    match (p.starts_with('*'), p.ends_with('*')) {
+        (true, true) => lowercase_name.contains(core),
+        (true, false) => lowercase_name.ends_with(core),
+        (false, true) => lowercase_name.starts_with(core),
+        (false, false) => lowercase_name == core,
+    }
+}
+
+fn default_bindings() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for (direction, key) in [("left","H"),("right","L"),("up","K"),("down","J")] {
+        m.insert(format!("focus-{direction}"), format!("Mod+{key}"));
+        m.insert(format!("move-{direction}"), format!("Mod+Shift+{key}"));
+    }
+    for (action, key) in [
+        ("stack-left","Mod+U"),("stack-right","Mod+I"),("unstack","Mod+O"),
+        ("launcher","Mod+Space"),("grow","Mod+Period"),("shrink","Mod+Comma"),("toggle-float","Mod+F"),("quit","Mod+Shift+Q"),
+    ] { m.insert(action.into(), key.into()); }
+    for n in 1..=9 {
+        m.insert(format!("workspace-{n}"), format!("Mod+{n}"));
+        m.insert(format!("send-to-workspace-{n}"), format!("Mod+Shift+{n}"));
+    }
+    m
+}
+
+fn modifier_bit(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "alt" => Some(1), "ctrl" | "control" => Some(2), "shift" => Some(4),
+        "win" | "super" => Some(8), _ => None,
+    }
+}
+fn parse_modifiers(s: &str) -> Result<u32, ConfigError> {
+    let mut bits = 0;
+    for part in s.split('+') {
+        let b = modifier_bit(part).ok_or_else(|| ConfigError(format!("unknown modifier '{part}'")))?;
+        ensure(bits & b == 0, format!("duplicate modifier '{part}'"))?;
+        bits |= b;
+    }
+    Ok(bits)
+}
+fn parse_chord(s: &str, configured_mod: u32) -> Result<(u32, u32), ConfigError> {
+    let mut bits = 0;
+    let mut pieces = s.split('+').map(str::trim).peekable();
+    while let Some(p) = pieces.next() {
+        if pieces.peek().is_none() {
+            let vk = vk(p).ok_or_else(|| ConfigError(format!("unknown key '{p}'")))?;
+            ensure(bits != 0, "a global hotkey must include a modifier")?;
+            return Ok((bits, vk));
+        }
+        let b = if p.eq_ignore_ascii_case("mod") { configured_mod } else {
+            modifier_bit(p).ok_or_else(|| ConfigError(format!("unknown modifier '{p}'")))?
+        };
+        ensure(bits & b == 0, format!("duplicate modifier '{p}'"))?;
+        bits |= b;
+    }
+    Err(ConfigError("empty chord".into()))
+}
+fn vk(s: &str) -> Option<u32> {
+    let s = s.to_ascii_uppercase();
+    if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() {
+        return Some(u32::from(s.as_bytes()[0]));
+    }
+    if let Some(n) = s.strip_prefix('F').and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
+        return Some(0x70 + n - 1);
+    }
+    Some(match s.as_str() {
+        "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28,
+        "ENTER" | "RETURN" => 0x0d, "SPACE" => 0x20, "TAB" => 9, "ESC" | "ESCAPE" => 0x1b,
+        "HOME" => 0x24, "END" => 0x23, "PAGEUP" => 0x21, "PAGEDOWN" => 0x22,
+        "COMMA" | "," => 0xbc, "PERIOD" | "." => 0xbe, "MINUS" | "-" => 0xbd,
+        "EQUAL" | "=" => 0xbb, _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

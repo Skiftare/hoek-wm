@@ -1,0 +1,103 @@
+name: Release Hoek
+on:
+  push:
+    branches: ['release/**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hoek-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      preview: ${{ steps.version.outputs.preview }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Validate release ref against workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/*) TAG="${GITHUB_REF#refs/tags/}" ;;
+            refs/heads/release/*) TAG="${GITHUB_REF#refs/heads/release/}" ;;
+            *) echo "Use a version tag or release/vX.Y.Z branch"; exit 1 ;;
+          esac
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]; then exit 1; fi
+          VERSION="${TAG#v}"; VERSION="${VERSION%%-*}"
+          VERSION="$VERSION" python - <<'PY'
+          import json,subprocess,os
+          d=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1']))
+          assert all(p['version']==os.environ['VERSION'] for p in d['packages']), 'Bump all package versions'
+          PY
+          PREVIEW=false; if [[ "$TAG" == *-* ]]; then PREVIEW=true; fi
+          printf 'tag=%s\nversion=%s\npreview=%s\n' "$TAG" "$VERSION" "$PREVIEW" >> "$GITHUB_OUTPUT"
+      - run: cargo test --workspace --locked
+  build:
+    needs: verify
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - name: Test, build, smoke-check and package with NSIS 3
+        shell: pwsh
+        env:
+          HOEK_UPDATE_PUBLIC_KEY_HEX: ${{ vars.HOEK_UPDATE_PUBLIC_KEY_HEX }}
+        run: ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hoek-private-release-assets
+          path: |
+            dist/Hoek-Setup.exe
+            dist/hoek-windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: hoek-private-release-assets
+          path: dist
+      - name: Verify payload hashes
+        working-directory: dist
+        run: sha256sum --strict -c SHA256SUMS.txt
+      - name: Sign stable update metadata when keys are configured
+        if: needs.verify.outputs.preview == 'false'
+        env:
+          HOEK_VERSION: ${{ needs.verify.outputs.version }}
+          HOEK_UPDATE_PUBLIC_KEY_HEX: ${{ vars.HOEK_UPDATE_PUBLIC_KEY_HEX }}
+          HOEK_UPDATE_SIGNING_KEY_B64: ${{ secrets.HOEK_UPDATE_SIGNING_KEY_B64 }}
+        run: python3 scripts/sign-release.py
+      - name: Publish new release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          PREVIEW: ${{ needs.verify.outputs.preview }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"; exit 1
+          fi
+          if TGT=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null); then
+            [ "$TGT" = "$GITHUB_SHA" ] || { echo "Tag points elsewhere"; exit 1; }
+          fi
+          args=(); note="Use Hoek-Setup.exe or the portable ZIP. See docs/RELEASES.md for update trust and installation."
+          if [ "$PREVIEW" = true ]; then args+=(--prerelease); note="Experimental build. Manual install; stable updater ignores this prerelease."; fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft "${args[@]}" --title "Hoek $TAG" --notes "$note" dist/*
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

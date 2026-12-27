@@ -1,0 +1,9 @@
+[package]
+name = "hoek-panel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+hoek-config = { path = "../hoek-config" }
+winapi = { version = "0.3.9", features = ["combaseapi", "d2d1", "dcommon", "dwrite", "errhandlingapi", "handleapi", "libloaderapi", "minwinbase", "objbase", "shellapi", "synchapi", "sysinfoapi", "winbase", "winerror", "winuser"] }
