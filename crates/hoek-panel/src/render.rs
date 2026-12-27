@@ -1,8 +1,9 @@
 // Direct2D owns one HWND render target on the UI thread; DirectWrite handles text.
 // The DEFAULT target permits OS-selected acceleration and software fallback under RDP.
-use crate::layout::{deactivate_button,fit_title,menu,status_slots,window_slot,workspace_slot,Box2,Hot,WorkspaceView};
-use crate::{widget_panel_bridge::{Facts,PanelWidgetLayout,WidgetBridge},widget_renderer::Tone};
-use hoek_config::Config;
+use crate::layout::{self,deactivate_button,fit_title,menu,status_slots,window_slot,workspace_slot,Box2,Hot,WorkspaceView};
+use crate::{widget_panel_bridge::{Facts,PanelWidgetLayout,WidgetBridge},widget_renderer::{Tone,WidgetOrder}};
+use hoek_config::{Config,PanelWidget};
+use hoek_core::module_manifest::WidgetRenderer;
 use std::{
     mem::zeroed,
     ptr::{null, null_mut},
@@ -71,6 +72,21 @@ struct Target {
     target: Com<ID2D1HwndRenderTarget>,
     w: u32,
     h: u32,
+}
+/// Config chooses only presentation of the audited compiled widget set.
+/// Validate again at the rendering boundary; if a future caller constructs
+/// invalid public fields, suppress that optional strip rather than silently
+/// enable omitted widgets, run anything, or alter the native controls.
+fn configured_widget_order(cfg:&Config)->WidgetOrder{
+    if cfg.panel.validate_widgets().is_err(){return WidgetOrder::empty();}
+    let renderers:Vec<_>=cfg.panel.widgets.iter().map(|w|match w{
+        PanelWidget::Workspaces=>WidgetRenderer::Workspaces,
+        PanelWidget::ManagedCount=>WidgetRenderer::ManagedCount,
+        PanelWidget::Controller=>WidgetRenderer::Health,
+        PanelWidget::Battery=>WidgetRenderer::Battery,
+        PanelWidget::Clock=>WidgetRenderer::Clock,
+    }).collect();
+    WidgetOrder::new(&renderers).unwrap_or_else(|_|WidgetOrder::empty())
 }
 pub struct Renderer {
     target: Option<Target>,
@@ -193,11 +209,12 @@ impl Renderer {
             // Top-edge panels keep their existing native rendering. For a
             // bottom panel use only disjoint free strips derived from the
             // same native Apps/Deactivate geometry. No external packs.
-            let widget_layout=if cfg.panel.edge==hoek_config::Edge::Bottom {
-                PanelWidgetLayout::new(w,h,dpi,workspace,focused_title.is_some())
-            }else{None};
-            let widget_frame=widget_layout.as_ref()
-                .and_then(|layout|self.widgets.plan(layout.areas,dpi,widget_facts));
+            let bottom_widgets=cfg.panel.edge==hoek_config::Edge::Bottom;
+            let widget_order=bottom_widgets.then(||configured_widget_order(cfg));
+            let widget_layout=widget_order.as_ref().and_then(|order|
+                PanelWidgetLayout::new_with_order(w,h,dpi,workspace,focused_title.is_some(),order));
+            let widget_frame=widget_layout.as_ref().zip(widget_order.as_ref())
+                .and_then(|(layout,order)|self.widgets.plan_with_order(layout.areas,dpi,widget_facts,order));
             if self.target.is_none() {
                 self.target = Some(self.create_target(hwnd, w, h, dpi)?);
             }
@@ -437,6 +454,18 @@ impl Renderer {
                 }
                 // Failed/too-small geometry or unavailable registry never
                 // widens a slot or draws over the two native controls.
+            }else if bottom_widgets{
+                // Invalid optional module geometry: keep only separately
+                // owned date/caption where the old safe layout allows them.
+                // Do not re-enable disabled configurable status widgets.
+                if let (Some(slot),Some(title))=(layout::window_slot_selected(width,height,None,false,false),focused_title){
+                    let left=slot.left+12.;
+                    fill(Box2{left:slot.left+3.,right:slot.left+6.,top:slot.top+5.,bottom:slot.bottom-5.},&accent);
+                    label(&fit_title(title,slot.right-left),left,slot.right,&fg,true);
+                }
+                if let Some(slot)=layout::status_slots_selected(width,height,None,false,false)[1]{
+                    label(date,slot.left,slot.right,&muted,false);
+                }
             }else{
                 // The center is read-only status: count and title are from the
                 // Hoek-managed active workspace, never from an invented task list.

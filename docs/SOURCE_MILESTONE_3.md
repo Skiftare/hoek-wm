@@ -1,7 +1,7 @@
 # Working source milestone toward Hoek 3.0
 
 Branch: experimental source development toward 3.0; numeric workspace
-version **0.5.0**. This is not a released product, a stable API/SDK, a
+version **0.5.1**. This is not a released product, a stable API/SDK, a
 production-ready desktop or an installer candidate. The earlier 0.3.0
 source-only distribution gates remain unconditional.
 
@@ -39,6 +39,30 @@ The broader modularity roadmap still needs independently authenticated
 runtime state, actual isolation and lifecycle checks, versioned interfaces,
 accessibility, compatibility and benchmarks.
 
+## 0.5.1 built-in preferences (TOML only)
+
+The panel stays disabled by default. When an explicitly enabled bottom
+panel is used in the future reviewed runtime, the optional
+`[panel].widgets` list represents only the fixed built-in descriptors:
+
+```toml
+[panel]
+enabled = true
+edge = "bottom"
+widgets = ["workspaces", "controller", "managed_count", "clock", "battery"]
+```
+
+Omitting `widgets` preserves the old default registry order. Reorder only
+within existing groups (left: workspaces; center: managed_count/controller;
+right: battery/clock), or omit descriptors. An empty list suppresses the
+built-in strip including workspace pills; host Apps, Deactivate, focused
+caption and date remain separate as available. Unknown IDs, duplicates
+and cross-group ordering are rejected, not silently rearranged. The top
+panel remains the previous legacy rendering path. Custom selection is
+TOML-only; it does not add a GUI editor, a plugin loader or a live
+configuration mutation. These are source capabilities to verify, not
+permission to start an unreviewed runtime.
+
 ## Evidence and gate
 
 The current development source remains under
@@ -61,7 +85,10 @@ cargo check --workspace --all-targets --release --locked
 Prior completed 0.4.1 source commit `40658cbc4b094c36d1712957b574eab1c152f94d`
 passed 341 Linux and 370 Windows tests including Widths UI helper tests,
 source-only guard checks and release-profile compile checking. This is a
-baseline, not a 0.5.0 result. Record the exact 0.5.0 commit and CI results
+baseline, not a 0.5.0 result. The 0.5.0 source commit `1740467aa6dc6dd7877d73c8f099aac058e35c70` passed
+377 Linux and 406 Windows tests, including built-in widget bridge and
+pure page/publisher tests, and source compile checking. Record the exact
+0.5.1 commit and CI results
 separately from prior prototype test counts. Native panel rendering and widget interaction must be tested
 on ordinary-user disposable Windows 10 and Windows 11 desktops with real
 multi-monitor/DPI/hotplug and restoration cases. Actual maintenance

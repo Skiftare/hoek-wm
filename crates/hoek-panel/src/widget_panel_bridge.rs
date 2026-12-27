@@ -7,9 +7,10 @@
 
 use crate::{layout::{self,Box2,WorkspaceView},widget_renderer::{
     BatteryStatus,ControllerStatus,DesktopSummary,LocalTime,ManagerFacts,ReadOnlyContext,
-    Rect,WidgetAreas,WidgetEngine,WidgetFrame,
+    Rect,WidgetAreas,WidgetEngine,WidgetFrame,WidgetOrder,
 }};
 use std::sync::atomic::{AtomicU64,Ordering};
+use hoek_core::module_manifest::WidgetRenderer;
 
 static NEXT_EPOCH:AtomicU64=AtomicU64::new(1);
 
@@ -61,6 +62,9 @@ impl WidgetBridge{
         Self{epoch,revision:0,last:None,engine:WidgetEngine::new(epoch).ok()}
     }
     pub fn plan(&mut self,areas:WidgetAreas,dpi:u32,facts:Facts)->Option<WidgetFrame>{
+        self.plan_with_order(areas,dpi,facts,&WidgetOrder::default())
+    }
+    pub fn plan_with_order(&mut self,areas:WidgetAreas,dpi:u32,facts:Facts,order:&WidgetOrder)->Option<WidgetFrame>{
         let engine=self.engine.as_mut()?;
         if self.last!=Some(facts){
             self.last=Some(facts);
@@ -75,7 +79,7 @@ impl WidgetBridge{
         // Every call is driven by an existing paint/resize event; no timer.
         // On geometry failure the adapter draws no widgets (or a static
         // fallback in a separately validated free area).
-        engine.plan(areas,dpi).ok().map(|plan|plan.frame)
+        engine.plan_with_order(areas,dpi,order).ok().map(|plan|plan.frame)
     }
 }
 
@@ -103,24 +107,31 @@ fn physical_strip(b:Box2,w:i32,h:i32,dpi:u32)->Option<Rect>{
 }
 impl PanelWidgetLayout{
     pub fn new(w:u32,h:u32,dpi:u32,workspace:WorkspaceView,has_caption:bool)->Option<Self>{
+        Self::new_with_order(w,h,dpi,workspace,has_caption,&WidgetOrder::default())
+    }
+    pub fn new_with_order(w:u32,h:u32,dpi:u32,workspace:WorkspaceView,has_caption:bool,order:&WidgetOrder)->Option<Self>{
         if !(48..=768).contains(&dpi)||w==0||h==0||w>32767||h>32767{return None;}
         let width=w as f32*96./dpi as f32;
         let height=h as f32*96./dpi as f32;
-        let workspace_count=workspace.geometry_count().or(Some(1)); // reserve compact unknown fallback
+        let workspace_count=if order.contains(WidgetRenderer::Workspaces){
+            workspace.geometry_count().or(Some(1)) // reserve compact unknown fallback
+        }else{None};
         let workspace_box=layout::workspace_slot(width,height,workspace_count);
         let pills=workspace_box.filter(|b|workspace.pills().is_some_and(|(_,count)|
             b.right-b.left>=count as f32*25.));
         let left=if pills.is_some(){None}else{
             workspace_box.and_then(|b|physical_strip(b,w as i32,h as i32,dpi))
         };
-        let old_status=layout::status_slots(width,height,workspace_count);
+        let has_clock=order.contains(WidgetRenderer::Clock);
+        let has_battery=order.contains(WidgetRenderer::Battery);
+        let old_status=layout::status_slots_selected(width,height,workspace_count,has_clock,has_battery);
         let mut date=None;let mut right=None;
-        if let Some(clock)=old_status[0]{
-            let end=clock.right;
+        let has_module_slot=old_status[0].is_some()||old_status[2].is_some();
+        if has_module_slot{
+            let end=old_status.iter().flatten().map(|b|b.right).fold(0.,f32::max);
             let start=old_status.iter().flatten().map(|b|b.left).fold(end,f32::min);
-            // Preserve a date label at the inner edge of the old status
-            // group; remaining adjacent strip holds battery + clock. The
-            // group stays strictly before Deactivate's unused gutter.
+            // Put the separately-owned date at the inner edge. The right
+            // strip contains only enabled clock/battery, no duplicate date.
             let module_left=if let Some(date_box)=old_status[1]{
                 let date_width=date_box.right-date_box.left;
                 date=Some(Box2{left:start,right:start+date_width,top:date_box.top,bottom:date_box.bottom});
@@ -128,20 +139,32 @@ impl PanelWidgetLayout{
             }else{start};
             right=physical_strip(Box2{left:module_left,right:end,top:0.,bottom:height},
                 w as i32,h as i32,dpi);
+        }else{
+            // Explicitly disabling both status widgets preserves the
+            // independently configured date and frees the unused strip.
+            date=old_status[1];
         }
         let mut caption=None;let mut center=None;
-        if let Some(slot)=layout::window_slot(width,height,workspace_count){
+        let managed=order.contains(WidgetRenderer::ManagedCount);
+        let controller=order.contains(WidgetRenderer::Health);
+        let center_enabled=managed||controller;
+        if let Some(slot)=layout::window_slot_selected(width,height,workspace_count,has_clock,has_battery){
             let available=slot.right-slot.left;
             let module_left=if has_caption{
-                // Preserve ≥104 DIP for the focus caption. If no useful
-                // room remains, omit center modules rather than cover it.
-                let group_max=312.; // compiled count + controller max + gap
-                let caption_width=(available-group_max-8.).max(104.).min(available);
+                let group_max=(if managed{128.}else{0.})+(if controller{176.}else{0.})
+                    +(if managed&&controller{8.}else{0.});
+                // Preserve ≥104 DIP for the focus caption. Disabled center
+                // widgets do not reserve unused space.
+                let caption_width=if center_enabled{
+                    (available-group_max-8.).max(104.).min(available)
+                }else{available};
                 caption=Some(Box2{left:slot.left,right:slot.left+caption_width,top:slot.top,bottom:slot.bottom});
                 slot.left+caption_width+8.
             }else{slot.left};
-            center=physical_strip(Box2{left:module_left,right:slot.right,top:0.,bottom:height},
-                w as i32,h as i32,dpi);
+            if center_enabled{
+                center=physical_strip(Box2{left:module_left,right:slot.right,top:0.,bottom:height},
+                    w as i32,h as i32,dpi);
+            }
         }
         Some(Self{areas:WidgetAreas{panel:Rect::new(0,0,w as i32,h as i32),left,center,right},
             pills,caption,date})
@@ -226,4 +249,68 @@ mod tests{
         assert_eq!(frame.availability,Availability::StaleContext);
         assert!(frame.items.iter().all(|i|i.module_id.is_none()));
     }
+    #[test]
+    fn disabled_workspaces_hides_pills_and_empty_order_keeps_date_caption(){
+        let a=WorkspaceView::Native{active:2,count:3};
+        let ordinary=PanelWidgetLayout::new(1280,38,96,a,true).unwrap();
+        let order=WidgetOrder::empty();
+        let disabled=PanelWidgetLayout::new_with_order(1280,38,96,a,true,&order).unwrap();
+        assert!(ordinary.pills.is_some()&&disabled.pills.is_none());
+        assert!(disabled.areas.left.is_none()&&disabled.areas.center.is_none()&&disabled.areas.right.is_none());
+        assert!(disabled.date.is_some()&&disabled.caption.is_some());
+        assert!(disabled.caption.unwrap().right-disabled.caption.unwrap().left>
+            ordinary.caption.unwrap().right-ordinary.caption.unwrap().left);
+        let mut bridge=WidgetBridge::new();
+        let f=bridge.plan_with_order(disabled.areas,96,facts(true,a,Some(3)),&order).unwrap();
+        assert!(f.items.is_empty());
+    }
+    #[test]
+    fn configurable_right_order_and_missing_left_and_center_slots_keep_native_targets(){
+        use WidgetRenderer::*;
+        let a=WorkspaceView::Native{active:1,count:3};
+        let order=WidgetOrder::new(&[Clock,Battery]).unwrap();
+        let g=PanelWidgetLayout::new_with_order(1280,38,96,a,true,&order).unwrap();
+        assert!(g.pills.is_none()&&g.areas.left.is_none()&&g.areas.center.is_none());
+        assert!(g.date.is_some()&&g.caption.is_some()&&g.areas.right.is_some());
+        let mut bridge=WidgetBridge::new();
+        let f=bridge.plan_with_order(g.areas,96,facts(true,a,Some(3)),&order).unwrap();
+        assert_eq!(f.items.iter().map(|i|i.text.as_str()).collect::<Vec<_>>(),["18:40","BAT 72%"]);
+        let deact=layout::deactivate_button(1280.,38.).unwrap().0;
+        assert!(f.items.iter().all(|i|(i.bounds.x+i.bounds.width) as f32<=deact.left));
+        let one=WidgetOrder::new(&[Battery]).unwrap();
+        let g=PanelWidgetLayout::new_with_order(1280,38,96,a,true,&one).unwrap();
+        assert!(g.date.is_some()&&g.caption.is_some());
+        let f=bridge.plan_with_order(g.areas,96,facts(true,a,Some(3)),&one).unwrap();
+        assert_eq!(f.items.len(),1);assert_eq!(f.items[0].text,"BAT 72%");
+        assert_eq!(bridge.revision,1); // only presentation preference changed
+    }
+    #[test]
+    fn subset_geometry_at_mixed_dpi_preserves_every_available_native_region(){
+        use WidgetRenderer::*;
+        for order in [WidgetOrder::empty(),WidgetOrder::new(&[Clock]).unwrap(),
+            WidgetOrder::new(&[Workspaces,Health,Clock]).unwrap(),
+            WidgetOrder::new(&[Health,ManagedCount,Battery]).unwrap()]{
+            for dpi in [96,120,144,192]{
+                for dip_width in [180u32,320,640,1024,1280,1920]{
+                    let w=dip_width*dpi/96;let h=38*dpi/96;
+                    let a=WorkspaceView::Native{active:1,count:3};
+                    let g=PanelWidgetLayout::new_with_order(w,h,dpi,a,true,&order).unwrap();
+                    let mut b=WidgetBridge::new();
+                    let f=b.plan_with_order(g.areas,dpi,facts(true,a,Some(3)),&order).unwrap();
+                    let (lw,lh)=(w as f32*96./dpi as f32,h as f32*96./dpi as f32);
+                    let mut reserved=vec![layout::menu(lw,lh)];
+                    if let Some((r,_))=layout::deactivate_button(lw,lh){reserved.push(r);}
+                    reserved.extend([g.pills,g.caption,g.date].into_iter().flatten());
+                    for item in f.items{
+                        let l=f64::from(item.bounds.x)*96./f64::from(dpi);
+                        let r=f64::from(item.bounds.x+item.bounds.width)*96./f64::from(dpi);
+                        for b in &reserved{
+                            assert!(r<=f64::from(b.left)+1e-6||l>=f64::from(b.right)-1e-6);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }

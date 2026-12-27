@@ -233,6 +233,44 @@ pub enum Edge {
     Bottom,
 }
 
+/// Fixed first-party bottom-panel widgets. This is data-only configuration:
+/// no plugin names, paths, command strings, scripts or external providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelWidget {
+    Workspaces,
+    ManagedCount,
+    Controller,
+    Battery,
+    Clock,
+}
+
+impl PanelWidget {
+    pub const DEFAULT_ORDER: [Self; 5] = [
+        Self::Workspaces, Self::ManagedCount, Self::Controller, Self::Battery, Self::Clock,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Workspaces => "workspaces",
+            Self::ManagedCount => "managed_count",
+            Self::Controller => "controller",
+            Self::Battery => "battery",
+            Self::Clock => "clock",
+        }
+    }
+
+    /// Left = 0, center = 1, right = 2. Layout remains in its existing
+    /// ownership group; users may reorder only within a group.
+    pub const fn group_rank(self) -> u8 {
+        match self {
+            Self::Workspaces => 0,
+            Self::ManagedCount | Self::Controller => 1,
+            Self::Battery | Self::Clock => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PanelConfig {
@@ -240,6 +278,10 @@ pub struct PanelConfig {
     pub enabled: bool,
     pub edge: Edge,
     pub height_px: u16,
+    /// Optional ordered built-in module strip for bottom panels only.
+    /// Omitted preserves the entire stock registry; [] disables all modules.
+    /// Apps, active-window label, date and Deactivate remain shell controls.
+    pub widgets: Vec<PanelWidget>,
     /// Phase A defaults to the previous primary-only panel.
     pub scope: PanelScope,
     /// Durable primary/verified CCD device selectors; never runtime handles or
@@ -253,6 +295,7 @@ impl Default for PanelConfig {
             enabled: false,
             edge: Edge::Bottom,
             height_px: 38,
+            widgets: PanelWidget::DEFAULT_ORDER.to_vec(),
             scope: PanelScope::Primary,
             monitors: Vec::new(),
         }
@@ -260,6 +303,20 @@ impl Default for PanelConfig {
 }
 
 impl PanelConfig {
+    /// Validate the complete fixed widget list before renderer use. Empty is
+    /// valid; a cross-group move is an error rather than silently reordered.
+    pub fn validate_widgets(&self) -> Result<(), ConfigError> {
+        ensure(self.widgets.len() <= PanelWidget::DEFAULT_ORDER.len(),
+            "panel.widgets: at most five built-in widgets")?;
+        for (i, widget) in self.widgets.iter().enumerate() {
+            ensure(!self.widgets[..i].contains(widget),
+                format!("panel.widgets: duplicate '{}'", widget.slug()))?;
+        }
+        ensure(self.widgets.windows(2).all(|pair| pair[0].group_rank() <= pair[1].group_rank()),
+            "panel.widgets: preserve left/center/right groups (workspaces; managed_count/controller; battery/clock)")?;
+        Ok(())
+    }
+
     /// Snapshot of the pure monitor preferences used by the future panel
     /// host. The runtime adapter owns discovery and AppBar/recovery readiness.
     pub fn monitor_prefs(&self) -> MonitorPrefs {
@@ -518,6 +575,7 @@ impl Config {
             self.appearance.radius_px <= 32,
             "appearance.radius_px: expected 0..32",
         )?;
+        self.panel.validate_widgets()?;
         self.panel.monitor_prefs().validate(&self.panel)
             .map_err(|e| ConfigError(e.to_string()))?;
         ensure(

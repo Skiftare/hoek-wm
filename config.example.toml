@@ -1,0 +1,119 @@
+# Hoek — optional config file. All settings have built-in defaults.
+# Copy this file to %LOCALAPPDATA%\Hoek\config.toml or pass --config PATH.
+# Nothing creates, replaces or edits your config automatically.
+# Sizes use logical pixels (96 DPI). Restart Hoek after changing the file.
+[layout]
+gap_px = 8
+default_width_percent = 48 # Two columns fit side by side on laptop displays.
+prevent_minimize = true # Only applies to tiled managed windows; internal parking is still allowed.
+
+[theme]
+preset = "graphite" # graphite | amber-night | paper | contrast | a named custom preset
+# Built-in themes have square corners. Select a base, then optionally override leaves below.
+# [theme.presets.desk-warm]
+# background = "#242120"
+# foreground = "#f0e9df"
+# accent = "#c69b64"
+# muted = "#a09a92"
+# radius_px = 3
+
+[appearance]
+# Explicit values here always override the selected base; omit to inherit it.
+# radius_px = 0       # Native app window corners are subject to Windows/DWM support.
+# background = "#1b1b1d"
+# foreground = "#ece8e1"
+# accent = "#c69b64"
+# muted = "#a09a92"
+
+[panel]
+enabled = false # Opt-in: native taskbar stays visible. Set true to show Hoek panel.
+edge = "bottom"    # top | bottom (native taskbar replacement requires bottom).
+height_px = 38
+scope = "primary" # primary | all; multi-monitor Phase A keeps native taskbars.
+# Built-in bottom panel modules only, in existing left / center / right groups.
+# Reorder within a group or omit unwanted modules; [] hides the module strip.
+# Removing workspaces also removes wide bottom-panel workspace pills. Top remains legacy.
+widgets = ["workspaces", "managed_count", "controller", "battery", "clock"]
+# Optional exact selectors (choose observed verified CCD device path in future UI/diagnostic).
+# Master enabled=false disables every custom panel, even if a rule requests true.
+# [[panel.monitors]]
+# selector = "primary"
+# height_px = 40
+# [[panel.monitors]]
+# selector = 'device:<verified CCD device path>'
+# enabled = false
+# edge = "bottom"
+# height_px = 36
+
+[desktop]
+workspace_backend = "native" # Native Windows desktops only; no artificial fallback.
+replace_taskbar = false # Explicit opt-in; requires enabled bottom primary-only panel in Phase A.
+taskbar_mode = "auto_hide" # auto_hide | hide (fully hide native bar); ignored unless replace_taskbar=true.
+# Hoek-only mode: enabled=true, edge="bottom", replace_taskbar=true, taskbar_mode="hide".
+# Original taskbar state is restored on orderly session exit; recover if abnormal exit.
+# Keep existing desktop wallpaper unless explicitly selecting a bundled image.
+wallpaper = "keep" # keep | graphite | amber | monolith; bundled artwork, restore on session exit.
+
+[launcher]
+max_results = 8
+text_scale_percent = 100 # Additional launcher font scale (100..200; compatible renderer required).
+
+[terminal]
+suggest_install = true # At most once/session after native fallback; no install without consent.
+# Leave program omitted to prefer Windows Terminal, then PowerShell, then CMD.
+# A custom executable must be an absolute local-drive .exe path.
+# If it cannot launch, Hoek reports the failure and tries the native fallbacks.
+# program = 'C:\Program Files\My Terminal\terminal.exe'
+# args = ["--new-window"] # Literal arguments, not a shell command string.
+
+[hotkeys]
+profile = "stock" # Explicit keyboard profile: stock | hoek_mod (LWin) | f24_mod (externally mapped F24).
+# Logical profiles activate Hoek+arrows/digits/D/Enter, Hoek+Shift+arrows, and other built-ins.
+# LWin is consumed in hoek_mod; right Win remains native. f24_mod changes no Win mapping.
+# Emergency quit in logical mode: Ctrl+Alt+Shift+Q; explicit non-Win custom quit allowed.
+# Only an exact shipped/full stock table is treated as built-ins on profile selection.
+# Partial/custom bindings remain explicit; Mod continues to mean the configured native modifier.
+mod = "Win+Ctrl+Alt" # Alias used wherever a binding contains Mod.
+                     # Older Ctrl+Alt profile can conflict with AltGr and editor shortcuts.
+                     # Windows reserves Win chords; verify your system accepts the chosen keys.
+[hotkeys.bindings]
+# The following are stock built-ins, shown for illustration. Other defaults remain active.
+# In logical profiles, complete exact stock tables use logical defaults; custom explicit bindings win.
+# To customize logical bindings use Hoek+Key. Hoek cannot be combined with native Win or used for quit.
+# Win+arrows and Win+1..9 can conflict with Windows Snap and pinned apps.
+# Check registration; stock mappings automatically try Mod+H/J/K/L or Mod+1..9 on OS error 1409.
+# H/J/K/L with Win alone remain native; explicit custom overrides are respected.
+# For a different Mod profile old Mod+H/J/K/L and Mod+1..9 defaults remain available; explicit bindings override.
+focus-left = "Win+Left"
+focus-down = "Win+Down"
+focus-up = "Win+Up"
+focus-right = "Win+Right"
+move-left = "Mod+Left"
+move-right = "Mod+Right"
+move-up = "Mod+Up"
+move-down = "Mod+Down"
+stack-left = "Mod+U"
+stack-right = "Mod+I"
+unstack = "Mod+O"
+grow = "Mod+Period"
+shrink = "Mod+Comma"
+toggle-float = "Mod+F"
+launcher = "Win+D" # Windows Show desktop may reserve this; on 1409, stock fallback is Mod+Space.
+terminal = "Win+Enter" # Independent of Mod; use "Mod+Enter" if Windows reserves Win+Enter.
+quit = "Mod+Q"      # Required safe exit.
+workspace-1 = "Win+1"           # Win+1..9 select workspace
+send-to-workspace-1 = "Mod+F1" # F1..F9 send focused window
+# To unbind an optional action, give it an empty string, e.g. grow = "".
+
+# Rules are optional and evaluated top to bottom. If no rule matches: tile.
+# exe is a basename, class is a Win32 class. If both supplied, BOTH must match.
+# Comparisons are case-insensitive; a leading/trailing * matches any text.
+# Uncomment all three lines of a rule together:
+# [[rules]]
+# exe = "calc*"     # Matches an executable basename starting with calc.
+# action = "float"
+
+# [[rules]]
+# class = "MyDialog*"
+# action = "ignore"  # Never manage; float is managed but outside the tiled strip.
+

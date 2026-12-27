@@ -42,6 +42,7 @@ pub enum WidgetError {
     InstanceMismatch,
     InvalidGeometry,
     InvalidDpi,
+    InvalidWidgetOrder,
 }
 impl From<ManifestError> for WidgetError{
     fn from(value:ManifestError)->Self{Self::Manifest(value)}
@@ -129,6 +130,45 @@ impl Registry{
             .cmp(&(rank(b.layout.placement),b.layout.order,&b.id)));
         Ok(Self{widgets})
     }
+}
+
+/// Validated presentation preference over the existing *compiled* registry.
+/// The manifest stays exact and trusted. This list can only hide or reorder
+/// the five reviewed renderers inside their fixed placement group; no
+/// external renderer, source, permission, interaction or theme can enter.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct WidgetOrder{renderers:Vec<WidgetRenderer>}
+impl Default for WidgetOrder{
+    fn default()->Self{Self{renderers:vec![WidgetRenderer::Workspaces,WidgetRenderer::ManagedCount,
+        WidgetRenderer::Health,WidgetRenderer::Battery,WidgetRenderer::Clock]}}
+}
+fn renderer_group(r:WidgetRenderer)->Option<Placement>{
+    match r{
+        WidgetRenderer::Workspaces=>Some(Placement::BottomLeft),
+        WidgetRenderer::ManagedCount|WidgetRenderer::Health=>Some(Placement::BottomCenter),
+        WidgetRenderer::Battery|WidgetRenderer::Clock=>Some(Placement::BottomRight),
+        WidgetRenderer::Cpu|WidgetRenderer::Memory=>None,
+    }
+}
+impl WidgetOrder{
+    pub fn new(renderers:&[WidgetRenderer])->Result<Self,WidgetError>{
+        if renderers.len()>MAX_WIDGETS{return Err(WidgetError::InvalidWidgetOrder);}
+        let mut order=Vec::with_capacity(renderers.len());
+        let mut prev=None;
+        for &r in renderers{
+            let group=rank(renderer_group(r).ok_or(WidgetError::InvalidWidgetOrder)?);
+            if order.contains(&r)||prev.is_some_and(|p|group<p){return Err(WidgetError::InvalidWidgetOrder);}
+            order.push(r);prev=Some(group);
+        }
+        Ok(Self{renderers:order})
+    }
+    /// Explicitly hide all module widgets. Existing Apps/Deactivate/date and
+    /// host-only focused caption are not represented by this preference.
+    pub fn empty()->Self{Self{renderers:Vec::new()}}
+    pub fn contains(&self,r:WidgetRenderer)->bool{self.renderers.contains(&r)}
+    pub fn renderers(&self)->&[WidgetRenderer]{&self.renderers}
+    pub fn has_group(&self,p:Placement)->bool{self.renderers.iter().any(|&r|renderer_group(r)==Some(p))}
+    pub fn is_empty(&self)->bool{self.renderers.is_empty()}
 }
 
 /// The first slice deliberately has no external registry installation API.
@@ -450,6 +490,13 @@ impl WidgetEngine{
     /// calls on its existing trusted local status, DPI or geometry changes.
     /// Invalid geometry revokes cached plan; caller must clear the old strip.
     pub fn plan(&mut self,areas:WidgetAreas,dpi:u32)->Result<PlanUpdate,WidgetError>{
+        self.plan_with_order(areas,dpi,&WidgetOrder::default())
+    }
+    /// Order is a validated host preference, never a caller-supplied pack
+    /// or entitlement. Only enabled compiled widgets participate in fit or
+    /// unavailable counts. Empty order suppresses dynamic and fallback
+    /// labels; existing native controls are outside this renderer.
+    pub fn plan_with_order(&mut self,areas:WidgetAreas,dpi:u32,order:&WidgetOrder)->Result<PlanUpdate,WidgetError>{
         if !(48..=768).contains(&dpi){self.last_frame=None;return Err(WidgetError::InvalidDpi);}
         if let Err(e)=areas.validate(){self.last_frame=None;return Err(e);}
         let availability=self.availability();
@@ -459,7 +506,13 @@ impl WidgetEngine{
             for (placement,slot) in [(Placement::BottomLeft,areas.left),
                 (Placement::BottomCenter,areas.center),(Placement::BottomRight,areas.right)]{
                 let mut candidates=Vec::new();
-                for reg in registry.widgets.iter().filter(|w|w.layout.placement==placement){
+                for renderer in order.renderers().iter().filter(|&&r|renderer_group(r)==Some(placement)){
+                    // Registry was independently validated from exact
+                    // compiled pack. Preference can only select a known
+                    // renderer; if absent fail closed, not synthesize one.
+                    let Some(reg)=registry.widgets.iter().find(|w|w.renderer==*renderer&&w.layout.placement==placement)else{
+                        self.last_frame=None;return Err(WidgetError::UnsupportedBuiltin);
+                    };
                     let Some(text)=text_for(reg,c) else{frame.absent_sources+=1;continue;};
                     candidates.push(Candidate{reg,text,width:dip(i32::from(reg.layout.min_width_dp),dpi),
                         max:dip(i32::from(reg.layout.max_width_dp),dpi),gap:dip(i32::from(reg.layout.gap_dp),dpi),
@@ -470,7 +523,15 @@ impl WidgetEngine{
                     frame.items.extend(items);frame.omitted_for_space+=omitted;
                 }else{frame.omitted_for_space+=candidates.len();}
             }
-        }else if let Some(item)=fallback(areas,dpi,availability){frame.items.push(item);}
+        }else if !order.is_empty(){
+            let allowed=WidgetAreas{
+                panel:areas.panel,
+                left:areas.left.filter(|_|order.has_group(Placement::BottomLeft)),
+                center:areas.center.filter(|_|order.has_group(Placement::BottomCenter)),
+                right:areas.right.filter(|_|order.has_group(Placement::BottomRight)),
+            };
+            if let Some(item)=fallback(allowed,dpi,availability){frame.items.push(item);}
+        }
         debug_assert!(frame.items.len()<=MAX_WIDGETS);
         let changed=self.last_frame.as_ref()!=Some(&frame);
         self.last_frame=Some(frame.clone());
@@ -662,4 +723,48 @@ mod tests{
         let tiny=WidgetAreas{panel:Rect::new(0,0,20,10),right:Some(Rect::new(0,0,20,10)),left:None,center:None};
         assert!(e.plan(tiny,96).unwrap().frame.items.is_empty());
     }
+    #[test]
+    fn bounded_fixed_group_order_rejects_duplicate_unsupported_and_cross_group(){
+        use WidgetRenderer::*;
+        assert_eq!(WidgetOrder::default().renderers(),&[Workspaces,ManagedCount,Health,Battery,Clock]);
+        assert_eq!(WidgetOrder::new(&[Workspaces,Health,ManagedCount,Clock,Battery]).unwrap().renderers(),
+            &[Workspaces,Health,ManagedCount,Clock,Battery]);
+        for bad in [&[Clock,Workspaces][..],&[Clock,Clock],&[Cpu],&[Memory],
+            &[Workspaces,Health,ManagedCount,Battery,Clock,Clock]]{
+            assert_eq!(WidgetOrder::new(bad),Err(WidgetError::InvalidWidgetOrder));
+        }
+        assert!(WidgetOrder::new(&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn explicit_order_filters_and_reorders_only_known_visual_groups(){
+        use WidgetRenderer::*;
+        let mut e=WidgetEngine::new(7).unwrap();e.update_context(context(1)).unwrap();
+        let order=WidgetOrder::new(&[Health,ManagedCount,Clock,Battery]).unwrap();
+        let p=e.plan_with_order(areas(),96,&order).unwrap();
+        let ids=p.frame.items.iter().map(|w|w.module_id.as_ref().unwrap().as_str()).collect::<Vec<_>>();
+        assert_eq!(ids,["hoek.panel.controller","hoek.panel.managed","hoek.panel.clock","hoek.panel.battery"]);
+        assert_eq!(p.frame.items.len(),4);assert_eq!(p.frame.omitted_for_space,0);
+        assert!(p.frame.items.iter().all(|w|w.placement!=Placement::BottomLeft));
+        assert!(item(&p.frame,"controller").bounds.x<item(&p.frame,"managed").bounds.x);
+        assert!(item(&p.frame,"clock").bounds.x<item(&p.frame,"battery").bounds.x);
+        assert_frame(&p.frame,areas());
+        assert!(!e.plan_with_order(areas(),96,&order).unwrap().changed);
+        let empty=e.plan_with_order(areas(),96,&WidgetOrder::empty()).unwrap();
+        assert!(empty.changed&&empty.frame.items.is_empty()&&empty.frame.omitted_for_space==0);
+    }
+    #[test]
+    fn disabled_groups_never_receive_stale_fallback_or_absent_source_count(){
+        use WidgetRenderer::*;
+        let mut e=WidgetEngine::new(7).unwrap();
+        let order=WidgetOrder::new(&[Workspaces]).unwrap();
+        let f=e.plan_with_order(areas(),96,&order).unwrap().frame;
+        assert_eq!(f.items.len(),1);assert_eq!(f.items[0].placement,Placement::BottomLeft);
+        assert!(f.items[0].module_id.is_none());
+        e.mark_stale();
+        assert!(e.plan_with_order(areas(),96,&WidgetOrder::empty()).unwrap().frame.items.is_empty());
+        let mut c=context(1);c.battery=BatteryStatus::Absent;e.update_context(c).unwrap();
+        let f=e.plan_with_order(areas(),96,&order).unwrap().frame;
+        assert_eq!(f.absent_sources,0);assert_eq!(f.items.len(),1);
+    }
+
 }

@@ -57,12 +57,16 @@ fn left_group_end(w:f32,h:f32,count:Option<u8>)->f32 {
     workspace_slot(w,h,count).map_or(menu(w,h).right,|b|b.right)
 }
 pub fn status_slots(w:f32,h:f32,count:Option<u8>)->[Option<Box2>;3] {
-    // Pack from right to left; optional clock, then date, then battery.
-    // Leave room for the managed foreground title when the screen allows.
+    status_slots_selected(w,h,count,true,true)
+}
+/// Future bottom-widget preferences may omit the *clock/battery* native
+/// reservations. Date is deliberately not configurable by that list.
+/// Same packing priority and bounds as the legacy/default layout.
+pub fn status_slots_selected(w:f32,h:f32,count:Option<u8>,clock:bool,battery:bool)->[Option<Box2>;3] {
     let mut right=deactivate_button(w,h).map_or(w-8.,|(b,_)|b.left-10.);
     let left=left_group_end(w,h,count)+8.+if w>=560. {130.} else {0.};
-    [60.,98.,82.].map(|size| {
-        if right-size<left {None} else {
+    [(60.,clock),(98.,true),(82.,battery)].map(|(size,enabled)| {
+        if !enabled||right-size<left {None} else {
             let item=control(right-size,right,h);
             right-=size+4.;
             Some(item)
@@ -70,8 +74,11 @@ pub fn status_slots(w:f32,h:f32,count:Option<u8>)->[Option<Box2>;3] {
     })
 }
 pub fn window_slot(w:f32,h:f32,count:Option<u8>)->Option<Box2> {
+    window_slot_selected(w,h,count,true,true)
+}
+pub fn window_slot_selected(w:f32,h:f32,count:Option<u8>,clock:bool,battery:bool)->Option<Box2> {
     let left=left_group_end(w,h,count)+12.;
-    let right=status_slots(w,h,count).into_iter().flatten().map(|b|b.left)
+    let right=status_slots_selected(w,h,count,clock,battery).into_iter().flatten().map(|b|b.left)
         .fold(deactivate_button(w,h).map_or(w-8.,|(b,_)|b.left),f32::min)-12.;
     if right-left>=104. {Some(control(left,right,h))} else {None}
 }
@@ -251,4 +258,22 @@ mod tests {
         assert_eq!(until_minute(59, 999), 10);
         assert_eq!(until_minute(0, 0), 60_000);
     }
+    #[test]
+    fn disabled_status_reservations_release_width_but_keep_date_and_native_controls(){
+        let w=1280.;let h=38.;
+        let normal=status_slots(w,h,Some(3));
+        let same=status_slots_selected(w,h,Some(3),true,true);
+        for (a,b) in normal.iter().zip(same.iter()){
+            assert_eq!(a.map(|r|(r.left,r.right)),b.map(|r|(r.left,r.right)));
+        }
+        let date_only=status_slots_selected(w,h,Some(3),false,false);
+        assert!(date_only[0].is_none()&&date_only[1].is_some()&&date_only[2].is_none());
+        let ordinary=window_slot(w,h,Some(3)).unwrap();
+        let freed=window_slot_selected(w,h,Some(3),false,false).unwrap();
+        assert!(freed.right>ordinary.right);
+        assert_eq!(action_at(w,h,menu(w,h).left+1.,h/2.),Hot::Apps);
+        let stop=deactivate_button(w,h).unwrap().0;
+        assert_eq!(action_at(w,h,stop.left+1.,h/2.),Hot::Deactivate);
+    }
+
 }

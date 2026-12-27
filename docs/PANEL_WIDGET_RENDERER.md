@@ -28,6 +28,21 @@ Each fixed widget receives its schema min/max width, padding/gap and resolved gr
 
 `WidgetEngine::plan(areas,dpi)` returns a bounded `WidgetFrame` of text-only draw descriptors (size, text rect, RGB foreground/background, explicit font em size in **physical pixels**, status), availability, omitted/absent counts and `changed` indicator. It allocates at most five items and has no timer/listener. Call only on relevant existing local context/DPI/geometry changes. Identical rendered content returns changed=false even when a trusted revision advances, enabling existing event-driven D2D painting. Native renderer clips/ellipsizes to text rect and uses 96 target DPI physical units or converts once to DIP; do not scale twice. This prototype does not paint native windows, allocate GPU resources, implement UIA, or claim runtime performance/compatibility. The compiled graphite theme is isolated; integrating it cannot silently rewrite the user's current theme.
 
+## Future 0.5.1 fixed widget presentation preferences
+
+The typed config field `[panel] widgets` is separate from the compiled manifest. Omitting it retains all current defaults. For example:
+
+```toml
+[panel]
+widgets = ["workspaces", "controller", "managed_count", "clock", "battery"]
+```
+
+Allowed IDs are `workspaces` (left), `managed_count` and `controller` (center), `battery` and `clock` (right). The list is the order **within fixed groups**, not arbitrary screen positioning. There are at most five unique items, unknown/duplicate/cross-group entries fail validation. Omit an item to disable it; explicit `widgets = []` disables the optional module strip, including preserved wide workspace pills on bottom panels. Native Apps, Deactivate, host date and focus caption remain outside the preference and cannot be disabled or moved through it. Top-edge panels retain their previous native status layout because the schema's module placements are bottom-only; on mixed-edge setups this preference applies to bottom panel(s).
+
+Native renderer consumes the validated typed config, maps it to the internal bounded `WidgetOrder`, and filters/reorders the already validated compiled registry. It does not mutate schema manifests, origin, capabilities, themes, data sources or interaction. Disabled widgets release their old geometry reservations (including wide workspace pills, clock/battery and center status labels) to the existing independent date/caption where possible. Native Apps/Deactivate hit targets are unchanged. If a future caller constructs invalid config fields despite loader validation, the optional module strip is suppressed, not silently re-enabled. An invalid optional geometry leaves only separately owned date/caption where safe. Empty selection also suppresses stale/unavailable module fallback text. Changes to order alone do not create a new status revision, data query, timer, IPC command or program launch.
+
+Narrow groups still omit widgets using fixed safety/readability priorities (clock before battery, controller before managed count); list order is visual, not a way to increase polling or allocate extra work area. No external packs are accepted. Additional pure tests cover duplicate/unsupported/cross-group preference rejection, enabled-order-only layout, disabled fallback groups, empty order, subset geometry and preservation of independent native controls.
+
 ## Standalone verification
 
 The pure module and exact core schema can be compiled together with a test harness:
@@ -38,4 +53,4 @@ extern crate self as hoek_core;
 #[path = "widget_renderer.rs"] mod widget_renderer;
 ```
 
-`rustc --edition 2021 --test test_harness.rs -o widget-tests` then run the test binary. 11 new test scenarios exercise exact compiled registry and order, even-valid external manifest/spoof rejection, known typed facts and accessibility labels, local facts through controller disconnect, stale high-water and epoch rejection, invalid values, unchanged render plans, mixed DPI signed nonoverlap, bounded small-area priorities, invalid geometry and static fallback. Runtime Windows GUI, native adapter integration, actual DPI text/clip/accessibility, resource usage and lifecycle tests remain separate. No integration into current refs until the future core/dispatcher and trust boundary are reviewed.
+`rustc --edition 2021 --test test_harness.rs -o widget-tests` then run the test binary. 14 widget-renderer test scenarios (plus separate bridge/layout tests) exercise exact compiled registry and order, even-valid external manifest/spoof rejection, known typed facts and accessibility labels, local facts through controller disconnect, stale high-water and epoch rejection, invalid values, unchanged render plans, mixed DPI signed nonoverlap, bounded small-area priorities, invalid geometry and static fallback. Runtime Windows GUI, native adapter integration, actual DPI text/clip/accessibility, resource usage and lifecycle tests remain separate. No integration into current refs until the future core/dispatcher and trust boundary are reviewed.

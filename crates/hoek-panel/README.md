@@ -18,6 +18,15 @@ The geometry bridge allocates disjoint, inward-rounded physical text strips betw
 
 The pure geometry/context tests and actual D2D integration are separate from live Windows verification. Check mixed-DPI/monitor layouts, clipping and small widths, actual local battery/clock, controller disconnect, preservation of wide native workspace pills/date/caption, Deactivate/Apps click areas, menu quick actions and taskbar recovery on a disposable Win10/11 desktop before treating this source as runtime verified. Accessible text descriptors exist in the plan; native UI Automation for these new labels is not implemented. See [the future renderer contract](../../docs/PANEL_WIDGET_RENDERER.md).
 
+### Fixed widget selection/order (future 0.5.1)
+
+```toml
+[panel]
+widgets = ["workspaces", "controller", "managed_count", "clock", "battery"]
+```
+
+The default when omitted is `["workspaces", "managed_count", "controller", "battery", "clock"]`. Only these built-ins are configurable; left group: workspaces, center: managed count/controller, right: battery/clock. Within each group the configured list order is honored; unknown names, duplicates, over five entries or moving a widget across its fixed group are rejected. Omit widgets to hide them, or set `widgets = []` to remove the optional module strip entirely. On the bottom panel, omitting Workspaces also hides the wide native workspace pills; disabled status reservations free space for the independently managed date and focus caption. Apps/Deactivate and the native quick-action menu remain available. On narrow screens the existing fixed priority omission still applies; order is visual rather than a new polling priority. Top-edge panels retain legacy native status layout. No external files/plugins/commands or new status sampling are introduced. A malformed preference is rejected by config validation; renderer additionally suppresses the optional strip if one somehow reaches it.
+
 The panel is opt-in. By default Windows' existing taskbar remains the single visible bar. To use Hoek's custom panel instead, set `panel.enabled = true` and `panel.edge = "bottom"` in your Hoek configuration. For opt-in replacement set `desktop.replace_taskbar = true` and select `desktop.taskbar_mode = "auto_hide"` (native bar remains available on hover) or `"hide"` (native bar is hidden while Hoek's bottom panel is ready, on supported configurations). The native session owns verification and recovery; unsupported or failed replacement leaves/restores the native bar. You can also enable Windows' built-in **Automatically hide the taskbar** setting yourself. The panel itself never modifies the taskbar setting. If you have an older configuration with an explicit `panel.enabled = true` and prefer only the native taskbar, switch it to `false`.
 
 ```powershell

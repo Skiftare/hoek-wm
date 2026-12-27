@@ -815,3 +815,82 @@ fn layout_settings_editor_noop_and_unrelated_apply_preserve_named_rules_and_comm
     assert_eq!(c.layout.resolve_global().unwrap().default_width_percent,64);
     assert_eq!(c.desktop.wallpaper,Wallpaper::Amber);
 }
+
+
+#[test]
+fn legacy_panel_widgets_preserve_stock_and_explicit_empty_is_distinct() {
+    let c = Config::from_toml("[panel]\nenabled=true\nedge='bottom'").unwrap();
+    assert_eq!(c.panel.widgets, PanelWidget::DEFAULT_ORDER);
+    assert_eq!(Config::default().panel.widgets, PanelWidget::DEFAULT_ORDER);
+    assert_eq!(
+        Config::from_toml(include_str!("../config.example.toml")).unwrap().panel.widgets,
+        PanelWidget::DEFAULT_ORDER
+    );
+    let empty = Config::from_toml("[panel]\nwidgets=[]").unwrap();
+    assert!(empty.panel.widgets.is_empty());
+    assert_eq!(empty.panel.enabled, Config::default().panel.enabled);
+    assert_ne!(empty.panel, Config::default().panel);
+}
+
+#[test]
+fn widgets_accept_subsets_and_order_within_existing_groups_only() {
+    use PanelWidget::*;
+    for (input, expected) in [
+        ("['workspaces','controller','managed_count','clock','battery']", vec![Workspaces,Controller,ManagedCount,Clock,Battery]),
+        ("['controller','clock']",vec![Controller,Clock]),
+        ("['battery']",vec![Battery]),
+        ("[]",vec![]),
+    ] {
+        let c=Config::from_toml(&format!("[panel]\nwidgets={input}")).unwrap();
+        assert_eq!(c.panel.widgets,expected);
+        c.panel.validate_widgets().unwrap();
+    }
+    assert_eq!(PanelWidget::DEFAULT_ORDER.map(PanelWidget::slug),
+        ["workspaces","managed_count","controller","battery","clock"]);
+}
+
+#[test]
+fn widgets_reject_invalid_names_duplicates_paths_cross_group_and_types() {
+    for input in [
+        "['clock','controller']",
+        "['managed_count','workspaces']",
+        "['battery','workspaces']",
+        "['clock','clock']",
+        "['workspaces','managed_count','controller','battery','clock','controller']",
+        "['Clock']",
+        "['network']",
+        "['https://example.invalid/widget']",
+        "['C:\\\\unsafe.exe']",
+        "[{name='clock',command='calc'}]",
+        "[1]",
+        "'clock'",
+    ] {
+        assert!(Config::from_toml(&format!("[panel]\nwidgets={input}")).is_err(), "accepted invalid widget list {input}");
+    }
+    let mut c = Config::default();
+    c.panel.widgets = vec![PanelWidget::Clock, PanelWidget::Workspaces];
+    assert!(c.validate().is_err());
+    c.panel.widgets = vec![PanelWidget::Battery, PanelWidget::Battery];
+    assert!(c.panel.validate_widgets().is_err());
+}
+
+#[test]
+fn unrelated_settings_apply_preserves_widget_list_comments_and_monitor_rules() {
+    let d=tempfile::tempdir().unwrap();
+    let p=d.path().join("config.toml");
+    let source="# local configuration\n[panel]\nenabled=true\nwidgets=['workspaces','clock'] # intentionally minimal\n[[panel.monitors]]\nselector='primary'\nheight_px=41 # laptop\n";
+    std::fs::write(&p,source).unwrap();
+    let mut editor=SettingsEditor::open(Some(&p)).unwrap();
+    editor.apply(editor.settings()).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(),source);
+    let mut settings=editor.settings();
+    settings.wallpaper=Wallpaper::Amber;
+    editor.apply(settings).unwrap();
+    let saved=std::fs::read_to_string(&p).unwrap();
+    for kept in ["# local configuration","widgets=['workspaces','clock'] # intentionally minimal","height_px=41 # laptop"] {
+        assert!(saved.contains(kept),"missing {kept}");
+    }
+    let c=Config::from_toml(&saved).unwrap();
+    assert_eq!(c.panel.widgets,vec![PanelWidget::Workspaces,PanelWidget::Clock]);
+    assert_eq!(c.desktop.wallpaper,Wallpaper::Amber);
+}
