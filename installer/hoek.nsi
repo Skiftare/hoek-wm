@@ -33,6 +33,9 @@ Var WasPanel
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+; Use absolute staging directory once; File commands below have portable basenames.
+!cd "${STAGE}"
+
 ; Match exact installed executable path before asking it to exit. Never kill processes by name.
 !macro STOP_OWN CLASS EXE FLAG FAIL
   FindWindow $0 "${CLASS}"
@@ -75,22 +78,24 @@ Section "Hoek (required)" Main
  StrCpy $WasPanel 0
  !insertmacro STOP_ALL StopFailed
  SetOutPath "$INSTDIR"
- File "${STAGE}/hoek-wm.exe"
- File "${STAGE}/hoek-session.exe"
- File "${STAGE}/hoek-panel.exe"
- File "${STAGE}/hoek-launcher.exe"
- File "${STAGE}/hoek-update.exe"
- File "${STAGE}/hoek.example.toml"
- File "${STAGE}/README.md"
- File "${STAGE}/ARCHITECTURE.md"
+ File "hoek-wm.exe"
+ File "hoek-session.exe"
+ File "hoek-panel.exe"
+ File "hoek-launcher.exe"
+ File "hoek-update.exe"
+ File "hoek.example.toml"
+ File "README.md"
+ File "ARCHITECTURE.md"
  SetOutPath "$INSTDIR\docs"
- File "${STAGE}/docs/VALIDATION.md"
- File "${STAGE}/docs/RELEASES.md"
+ !cd "docs"
+ File "VALIDATION.md"
+ File "RELEASES.md"
+ !cd ".."
 !ifdef SIGNED_FEED
  ; Trust bootstrap only. Never overwrite an existing user trust anchor.
  SetOutPath "$LOCALAPPDATA\Hoek"
  SetOverwrite off
- File "/oname=update.conf" "${STAGE}/update.example.conf"
+ File "/oname=update.conf" "update.example.conf"
  SetOverwrite on
 !endif
  SetOutPath "$INSTDIR"
