@@ -1,6 +1,10 @@
 //! Event-driven Hoek Win32 host; the Explorer shell and DWM remain untouched.
 #[cfg(any(windows, test))]
 mod ack;
+#[cfg(any(windows, test))]
+mod frame;
+#[cfg(windows)]
+mod wallpaper;
 #[cfg(windows)]
 mod manager;
 #[cfg(windows)]

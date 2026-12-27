@@ -168,8 +168,8 @@ impl Manager {
         let external_full = !os::iconic(id)
             && !os::zoomed(id)
             && os::fullscreen(id, w.desk.0)
-            && os::bounds(id) != w.last_rect
-            && !matches!(w.delivery.wanted,Some(Target::Tile(r)) if Some(r)==os::bounds(id));
+            && !w.last_rect.is_some_and(|r|os::matches_frame(id,r))
+            && !matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
         match policy(
             w.moved,
             w.parked,
@@ -307,14 +307,13 @@ impl Manager {
                     }
                 }
             }
-            let bounds = os::bounds(id);
-            let ours = bounds.is_some()
-                && (bounds == w.last_rect
-                    || matches!(w.delivery.wanted,Some(Target::Tile(r)) if Some(r)==bounds));
+            let ours=w.last_rect.is_some_and(|r|os::matches_frame(id,r))
+                 || matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
+            let recover=crate::frame::recover_minimize(self.cfg.layout.prevent_minimize,w.in_layout,w.floating,w.parked,iconic);
             let suspended = !os::visible(id)
                 || os::cloaked(id)
                 || os::zoomed(id)
-                || (!w.parked && iconic)
+                || (!w.parked && iconic && !recover)
                 || (!iconic && os::fullscreen(id, w.desk.0) && !ours);
             w.suspended = suspended;
             if suspended {
@@ -399,6 +398,7 @@ impl Manager {
                 }
                 let r = p.rect;
                 let iconic = os::iconic(id);
+                let recover=crate::frame::recover_minimize(self.cfg.layout.prevent_minimize,w.in_layout,w.floating,w.parked,iconic);
                 let target = if active && p.visible && fits(r, area) {
                     Target::Tile(r)
                 } else {
@@ -406,7 +406,7 @@ impl Manager {
                 };
                 match target {
                     Target::Park => {
-                        if !w.parked && iconic {
+                        if !w.parked && iconic && !recover {
                             continue;
                         }
                         w.parked = true;
@@ -420,11 +420,11 @@ impl Manager {
                         }
                     }
                     Target::Tile(rect) => {
-                        if !w.parked && iconic {
+                        if !w.parked && iconic && !recover {
                             continue;
                         }
                         let reversing = w.parked && w.delivery.wanted == Some(Target::Park);
-                        let actual = !reversing && !iconic && os::bounds(id) == Some(rect);
+                        let actual = !reversing && !iconic && os::matches_frame(id,rect);
                         match w.delivery.advance(target, actual, now) {
                             Step::Done => {
                                 w.parked = false;
@@ -432,7 +432,7 @@ impl Manager {
                                 w.last_rect = Some(rect);
                             }
                             Step::Send => {
-                                if w.parked {
+                                if w.parked || recover {
                                     os::unpark(id);
                                 }
                                 if !iconic && os::position(id, rect) {

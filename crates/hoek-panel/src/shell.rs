@@ -43,6 +43,9 @@ const CLICK: usize = 6;
 const TICK: usize = 7;
 const FULL: usize = 8;
 const WINDOW_ARRANGE: usize = 9;
+const HOVER: usize = 10;
+const LEAVE: usize = 11;
+const PRESS: usize = 12;
 static EXPLORER_RESTART: AtomicU32 = AtomicU32::new(0);
 static WS_CHANGE: AtomicU32 = AtomicU32::new(0);
 fn wide(s: &str) -> Vec<u16> {
@@ -87,6 +90,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) 
             EndPaint(hwnd, &ps);
             post(hwnd, PAINT, 0)
         }
+        WM_MOUSEMOVE => post(hwnd, HOVER, l),
+        WM_MOUSELEAVE => post(hwnd, LEAVE, 0),
+        WM_LBUTTONDOWN => post(hwnd, PRESS, l),
         WM_LBUTTONUP => post(hwnd, CLICK, l),
         WM_RBUTTONUP => post(hwnd, MENU, 0),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => post(hwnd, ARRANGE, 0),
@@ -242,6 +248,9 @@ pub fn run() -> Result<(), String> {
             path,
             last_rect: None,
             fullscreen: false,
+            hot: layout::Hot::None,
+            pressed: layout::Hot::None,
+            tracking: false,
         };
         panel.register()?;
         panel.position()?;
@@ -278,21 +287,45 @@ pub fn run() -> Result<(), String> {
                         panel.clock_timer()?;
                         InvalidateRect(hwnd, null(), 0);
                     }
+                    HOVER => {
+                        if !panel.tracking {
+                            let mut track: TRACKMOUSEEVENT = zeroed();
+                            track.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                            track.dwFlags = TME_LEAVE;
+                            track.hwndTrack = hwnd;
+                            panel.tracking = TrackMouseEvent(&mut track) != 0;
+                        }
+                        let next = panel.action_at(msg.lParam);
+                        if panel.hot != next {
+                            panel.hot = next;
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    LEAVE => {
+                        panel.tracking = false;
+                        panel.pressed = layout::Hot::None;
+                        if panel.hot != layout::Hot::None {
+                            panel.hot = layout::Hot::None;
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    PRESS => panel.pressed = panel.action_at(msg.lParam),
                     CLICK => {
-                        let (w, h, d) = panel.dimensions();
-                        let x = (msg.lParam as u16 as i16) as f32 * 96. / d as f32;
-                        let y = ((msg.lParam as u32 >> 16) as u16 as i16) as f32 * 96. / d as f32;
-                        let (width, height) =
-                            (w as f32 * 96. / d as f32, h as f32 * 96. / d as f32);
-                        if layout::deactivate_button(width, height)
-                            .is_some_and(|(b, _)| b.hit(x, y))
-                        {
-                            if let Err(e) = deactivate() {
-                                report(&e);
-                            }
-                        } else if layout::menu(width, height).hit(x, y) {
-                            if let Err(e) = launch(panel.path.as_deref()) {
-                                report(&e);
+                        let released = panel.action_at(msg.lParam);
+                        let pressed = std::mem::replace(&mut panel.pressed, layout::Hot::None);
+                        if pressed == released {
+                            match released {
+                                layout::Hot::Deactivate => {
+                                    if let Err(e) = deactivate() {
+                                        report(&e);
+                                    }
+                                }
+                                layout::Hot::Apps => {
+                                    if let Err(e) = launch(panel.path.as_deref()) {
+                                        report(&e);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -365,8 +398,17 @@ struct Panel {
     path: Option<PathBuf>,
     last_rect: Option<(i32, i32, i32, i32)>,
     fullscreen: bool,
+    hot: layout::Hot,
+    pressed: layout::Hot,
+    tracking: bool,
 }
 impl Panel {
+    unsafe fn action_at(&self, param: isize) -> layout::Hot {
+        let (w, h, d) = self.dimensions();
+        let x = (param as u16 as i16) as f32 * 96. / d as f32;
+        let y = ((param as u32 >> 16) as u16 as i16) as f32 * 96. / d as f32;
+        layout::action_at(w as f32 * 96. / d as f32, h as f32 * 96. / d as f32, x, y)
+    }
     unsafe fn register(&mut self) -> Result<(), String> {
         self.last_rect = None;
         let mut b = bar(self.hwnd);
@@ -503,6 +545,7 @@ impl Panel {
                 &clock,
                 &date,
                 battery.as_deref(),
+                self.hot,
             ) {
                 Ok(()) => return Ok(()),
                 Err(hr) if hr as u32 == 0x8899_000C => renderer.forget_target(),

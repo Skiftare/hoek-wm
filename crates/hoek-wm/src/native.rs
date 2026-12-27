@@ -363,6 +363,19 @@ fn quit_existing() -> Result<(), String> {
         }
     }
     if errors.is_empty() {
+        // Serialize stale wallpaper recovery against a new session. This is the
+        // existing session singleton, not a second background service.
+        unsafe {
+            let lock=CreateMutexW(null(),0,os::wide("Local\\Hoek.WindowManager.v1").as_ptr());
+            if lock.is_null() {return Err("Could not verify session lock during wallpaper recovery".into())}
+            if GetLastError()==ERROR_ALREADY_EXISTS {
+                CloseHandle(lock);
+                return Err("A Hoek session is still active; wallpaper recovery postponed".into())
+            }
+            let result=crate::wallpaper::recover_pending();
+            CloseHandle(lock);
+            result?;
+        }
         Ok(())
     } else {
         Err(format!("Deactivation incomplete:\n{}", errors.join("\n")))
@@ -462,6 +475,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
         return Err("a registered quit hotkey is required".into());
     }
     control.listen()?;
+    let mut wallpaper=crate::wallpaper::SessionWallpaper::start(if with_panel {cfg.desktop.wallpaper.asset_name()} else {None})?;
     let panel_enabled = with_panel && cfg.panel.enabled;
     let mut mgr = Manager::new(cfg, path.clone());
     let ws = unsafe { RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr()) };
@@ -551,8 +565,11 @@ pub fn run(with_panel: bool) -> Result<(), String> {
         close_component("HoekPanelWindow", &["hoek-panel.exe"], WM_CLOSE, 1000).is_ok();
     let stopped_launcher =
         close_component("HoekLauncherWindow", &["hoek-launcher.exe"], WM_CLOSE, 1000).is_ok();
+    let wallpaper_result=wallpaper.restore();
+    if let Err(e)=&wallpaper_result {eprintln!("hoek-wm: wallpaper restoration incomplete: {e}");}
+    drop(wallpaper);
     drop(control);
-    if n != 0 || !stopped_panel || !stopped_launcher {
+    if n != 0 || !stopped_panel || !stopped_launcher || wallpaper_result.is_err() {
         eprintln!("hoek-wm: deactivation incomplete; {n} windows did not acknowledge restoration; panel stopped={stopped_panel}, launcher stopped={stopped_launcher}");
         // The requesting --deactivate process reports this code to its caller.
         // Do not block GUI session shutdown with a modal dialog here.

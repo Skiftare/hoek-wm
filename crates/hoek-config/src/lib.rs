@@ -15,6 +15,7 @@ pub struct Config {
     pub panel: PanelConfig,
     pub launcher: LauncherConfig,
     pub terminal: TerminalConfig,
+    pub desktop: DesktopConfig,
     pub hotkeys: HotkeyConfig,
     pub rules: Vec<WindowRule>,
 }
@@ -24,6 +25,8 @@ pub struct Config {
 pub struct LayoutConfig {
     pub gap_px: i32,
     pub default_width_percent: u8,
+    /// Restore user-minimized tiled windows; Hoek-managed parking remains allowed.
+    pub prevent_minimize: bool,
 }
 
 impl Default for LayoutConfig {
@@ -31,6 +34,7 @@ impl Default for LayoutConfig {
         Self {
             gap_px: 8,
             default_width_percent: 48,
+            prevent_minimize: true,
         }
     }
 }
@@ -74,12 +78,61 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             radius_px: 0,
-            background: Rgb::new(16, 20, 25),
-            foreground: Rgb::new(231, 236, 240),
-            accent: Rgb::new(114, 222, 209),
-            muted: Rgb::new(149, 160, 173),
+            background: Rgb::new(27, 27, 29),
+            foreground: Rgb::new(236, 232, 225),
+            accent: Rgb::new(198, 155, 100),
+            muted: Rgb::new(160, 154, 146),
         }
     }
+}
+
+impl AppearanceConfig {
+    // Migrate only the complete legacy built-in palette in memory. Partial or
+    // custom color tuples and the user's radius remain unchanged; never rewrite
+    // TOML or persist an appearance change on the user's behalf.
+    fn migrate_legacy_palette(&mut self) {
+        if self.background == Rgb::new(16, 20, 25)
+            && self.foreground == Rgb::new(231, 236, 240)
+            && self.accent == Rgb::new(114, 222, 209)
+            && self.muted == Rgb::new(149, 160, 173)
+        {
+            let new = Self::default();
+            self.background = new.background;
+            self.foreground = new.foreground;
+            self.accent = new.accent;
+            self.muted = new.muted;
+        }
+    }
+}
+
+/// A bundled original desktop background or an explicit no-change selection.
+/// Untrusted external filenames are not accepted as wallpaper selectors.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wallpaper {
+    #[default]
+    Keep,
+    Graphite,
+    Amber,
+    Monolith,
+}
+
+impl Wallpaper {
+    pub const fn asset_name(self) -> Option<&'static str> {
+        match self {
+            Self::Keep => None,
+            Self::Graphite => Some("graphite.jpg"),
+            Self::Amber => Some("amber.jpg"),
+            Self::Monolith => Some("monolith.jpg"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DesktopConfig {
+    /// Keep the original wallpaper unless a bundled asset is explicitly selected.
+    pub wallpaper: Wallpaper,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize)]
@@ -100,9 +153,9 @@ pub struct PanelConfig {
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             edge: Edge::Top,
-            height_px: 30,
+            height_px: 38,
         }
     }
 }
@@ -282,9 +335,10 @@ fn ensure(ok: bool, message: impl Into<String>) -> Result<(), ConfigError> {
 
 impl Config {
     pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(input.trim_start_matches('\u{feff}'))
+        let mut cfg: Self = toml::from_str(input.trim_start_matches('\u{feff}'))
             .map_err(|e| ConfigError(e.to_string()))?;
         cfg.validate()?;
+        cfg.appearance.migrate_legacy_palette();
         Ok(cfg)
     }
 

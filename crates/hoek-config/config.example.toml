@@ -5,18 +5,23 @@
 [layout]
 gap_px = 8
 default_width_percent = 48 # Two columns fit side by side on laptop displays.
+prevent_minimize = true # Only applies to tiled managed windows; internal parking is still allowed.
 
 [appearance]
 radius_px = 0       # Native app window corners are subject to Windows/DWM support.
-background = "#101419"
-foreground = "#e7ecf0"
-accent = "#72ded1"
-muted = "#95a0ad"
+background = "#1b1b1d"
+foreground = "#ece8e1"
+accent = "#c69b64"
+muted = "#a09a92"
 
 [panel]
-enabled = true
+enabled = false # Opt-in: native taskbar stays visible. Set true to show Hoek panel.
 edge = "top"       # top | bottom
-height_px = 30
+height_px = 38
+
+[desktop]
+# Keep existing desktop wallpaper unless explicitly selecting a bundled image.
+wallpaper = "keep" # keep | graphite | amber | monolith; bundled artwork, restore on session exit.
 
 [launcher]
 max_results = 8

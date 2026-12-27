@@ -90,6 +90,18 @@ pub fn bounds(id: Id) -> Option<Rect> {
         (GetWindowRect(hwnd(id), &mut r) != 0).then(|| rect(r))
     }
 }
+/// Documented DWM attribute 9 is extended visible frame bounds in screen pixels.
+pub fn frame_bounds(id:Id)->Option<Rect>{
+    if iconic(id){return None}
+    unsafe {
+        let mut r:RECT=zeroed();
+        let ok=DwmGetWindowAttribute(hwnd(id),9,(&mut r as *mut RECT).cast::<c_void>(),size_of::<RECT>() as u32)>=0;
+        if ok && r.right>r.left && r.bottom>r.top{Some(rect(r))}else{bounds(id)}
+    }
+}
+pub fn matches_frame(id:Id,target:Rect)->bool {
+    frame_bounds(id).is_some_and(|actual|crate::frame::matches(target,actual))
+}
 pub fn fullscreen(id: Id, m: Monitor) -> bool {
     let Some((_, s)) = work(m) else { return false };
     let Some(r) = bounds(id) else { return false };
@@ -141,7 +153,8 @@ pub fn eligible(id: Id) -> bool {
         let style = GetWindowLongW(h, GWL_STYLE) as u32;
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         if style & WS_CHILD != 0
-            || style & WS_THICKFRAME == 0
+            || (style & WS_THICKFRAME == 0
+                && !(ex & WS_EX_APPWINDOW != 0 && style & (WS_MAXIMIZEBOX|WS_MINIMIZEBOX)!=0))
             || ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) != 0
         {
             return false;
@@ -241,6 +254,10 @@ pub fn restored(id: Id, want: &WINDOWPLACEMENT) -> bool {
     })
 }
 pub fn position(id: Id, r: Rect) -> bool {
+    let r=match (bounds(id),frame_bounds(id)){
+        (Some(raw),Some(frame))=>crate::frame::outer_for(r,raw,frame),
+        _=>r,
+    };
     unsafe {
         SetWindowPos(
             hwnd(id),

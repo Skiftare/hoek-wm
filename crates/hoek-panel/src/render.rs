@@ -1,6 +1,6 @@
 // Direct2D owns one HWND render target on the UI thread; DirectWrite handles text.
 // The DEFAULT target permits OS-selected acceleration and software fallback under RDP.
-use crate::layout::{deactivate_button, menu, Box2};
+use crate::layout::{deactivate_button, menu, status_slots, workspace_slot, Box2, Hot};
 use hoek_config::Config;
 use std::{
     mem::zeroed,
@@ -43,6 +43,14 @@ fn color(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
         a: 1.,
     }
 }
+fn mix(a: &D2D1_COLOR_F, b: &D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.,
+    }
+}
 fn rect(b: Box2) -> D2D1_RECT_F {
     D2D1_RECT_F {
         left: b.left,
@@ -60,6 +68,7 @@ struct Target {
 pub struct Renderer {
     target: Option<Target>,
     format: Com<IDWriteTextFormat>,
+    regular: Com<IDWriteTextFormat>,
     factory: Com<ID2D1Factory>,
 }
 impl Renderer {
@@ -95,9 +104,25 @@ impl Renderer {
             (*format.0).SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             (*format.0).SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             (*format.0).SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let regular: Com<IDWriteTextFormat> = create(|p| {
+                (*write.0).CreateTextFormat(
+                    wide("Segoe UI").as_ptr(),
+                    null_mut(),
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.,
+                    wide("en-US").as_ptr(),
+                    p,
+                )
+            })?;
+            (*regular.0).SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            (*regular.0).SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            (*regular.0).SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             Ok(Self {
                 target: None,
                 format,
+                regular,
                 factory,
             })
         }
@@ -140,6 +165,7 @@ impl Renderer {
         clock: &str,
         date: &str,
         battery: Option<&str>,
+        hot: Hot,
     ) -> Result<(), i32> {
         unsafe {
             let (w, h) = size;
@@ -173,7 +199,7 @@ impl Renderer {
             let muted = color(b.muted.r, b.muted.g, b.muted.b);
             let ink = &*t.brush.0;
             let brush = t.brush.0 as *mut ID2D1Brush;
-            let label = |s: &str, x1: f32, x2: f32, c: &D2D1_COLOR_F| {
+            let label = |s: &str, x1: f32, x2: f32, c: &D2D1_COLOR_F, strong: bool| {
                 if x2 <= x1 {
                     return;
                 }
@@ -182,7 +208,11 @@ impl Renderer {
                 target.DrawText(
                     chars.as_ptr(),
                     chars.len() as u32,
-                    self.format.0,
+                    if strong {
+                        self.format.0
+                    } else {
+                        self.regular.0
+                    },
                     &D2D1_RECT_F {
                         left: x1,
                         top: 0.,
@@ -194,66 +224,183 @@ impl Renderer {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             };
+            let surface = mix(&bg, &fg, 0.07);
+            let hover_surface = mix(&bg, &fg, 0.12);
+            let rule = mix(&bg, &fg, 0.18);
+            let soft_rule = mix(&bg, &fg, 0.105);
+            let fill = |box2: Box2, c: &D2D1_COLOR_F| {
+                ink.SetColor(c);
+                target.FillRectangle(&rect(box2), brush);
+            };
+            let tile = |box2: Box2, background: &D2D1_COLOR_F, border: &D2D1_COLOR_F| {
+                let r = f32::from(b.radius_px).min(((box2.bottom - box2.top) / 2.).max(0.));
+                ink.SetColor(background);
+                if r == 0. {
+                    target.FillRectangle(&rect(box2), brush);
+                } else {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(box2),
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        brush,
+                    );
+                }
+                ink.SetColor(border);
+                if r == 0. {
+                    target.DrawRectangle(&rect(box2), brush, 1., null_mut());
+                } else {
+                    target.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(box2),
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        brush,
+                        1.,
+                        null_mut(),
+                    );
+                }
+            };
+            let divider = |x: f32| {
+                fill(
+                    Box2 {
+                        left: x,
+                        right: x + 1.,
+                        top: height * 0.25,
+                        bottom: height * 0.75,
+                    },
+                    &soft_rule,
+                );
+            };
             target.BeginDraw();
             target.Clear(&bg);
-            let button = menu(width, height);
-            ink.SetColor(&accent);
-            let r = f32::from(b.radius_px).min(((button.bottom - button.top) / 2.).max(0.));
-            if r == 0. {
-                target.FillRectangle(&rect(button), brush);
+            // Shell boundary is deliberately quiet; a single hairline separates bar and desktop.
+            let line_y = if matches!(cfg.panel.edge, hoek_config::Edge::Top) {
+                height - 1.
             } else {
-                target.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect(button),
-                        radiusX: r,
-                        radiusY: r,
+                0.
+            };
+            fill(
+                Box2 {
+                    left: 0.,
+                    top: line_y,
+                    right: width,
+                    bottom: line_y + 1.,
+                },
+                &rule,
+            );
+            let button = menu(width, height);
+            let ws_slot = workspace_slot(width, height);
+            let mid = height / 2.;
+            // Original Hoek mark: two angular strokes, drawn as native geometry.
+            if button.left >= 36. {
+                fill(
+                    Box2 {
+                        left: 12.,
+                        top: mid - 7.,
+                        right: 15.,
+                        bottom: mid + 7.,
                     },
-                    brush,
+                    &accent,
+                );
+                fill(
+                    Box2 {
+                        left: 15.,
+                        top: mid + 4.,
+                        right: 25.,
+                        bottom: mid + 7.,
+                    },
+                    &accent,
+                );
+                fill(
+                    Box2 {
+                        left: 22.,
+                        top: mid - 7.,
+                        right: 25.,
+                        bottom: mid - 2.,
+                    },
+                    &accent,
+                );
+                if button.left >= 91. && ws_slot.map_or(true, |b| b.left >= 95.) {
+                    label("HOEK", 30., 86., &fg, true);
+                }
+            }
+            if let (Some(slot), Some(n)) = (ws_slot, workspace) {
+                if slot.left >= 95. {
+                    divider(slot.left - 6.);
+                }
+                tile(slot, &surface, &rule);
+                fill(
+                    Box2 {
+                        left: slot.left,
+                        top: slot.top + 2.,
+                        right: slot.left + 2.,
+                        bottom: slot.bottom - 2.,
+                    },
+                    &accent,
+                );
+                label(
+                    &format!("WS  {:02}", n),
+                    slot.left + 4.,
+                    slot.right,
+                    &fg,
+                    true,
                 );
             }
-            // Contrast against the accent, rather than assuming it is always light.
-            let button_ink = if 0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b > 0.55 {
-                color(15, 18, 22)
-            } else {
-                color(255, 255, 255)
-            };
-            label("Apps", button.left, button.right, &button_ink);
-            if width >= 225. {
-                if let Some((deactivate, title)) = deactivate_button(width, height) {
-                    ink.SetColor(&muted);
-                    let r = f32::from(b.radius_px)
-                        .min(((deactivate.bottom - deactivate.top) / 2.).max(0.));
-                    if r == 0. {
-                        target.DrawRectangle(&rect(deactivate), brush, 1., null_mut());
-                    } else {
-                        target.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: rect(deactivate),
-                                radiusX: r,
-                                radiusY: r,
+            // Center launcher: neutral graphite rather than a saturated colored rectangle.
+            tile(
+                button,
+                if hot == Hot::Apps {
+                    &hover_surface
+                } else {
+                    &surface
+                },
+                if hot == Hot::Apps { &accent } else { &rule },
+            );
+            if button.right - button.left >= 72. {
+                let gx = button.left + 18.;
+                for dx in [0., 6.] {
+                    for dy in [0., 6.] {
+                        fill(
+                            Box2 {
+                                left: gx + dx,
+                                top: mid - 5. + dy,
+                                right: gx + dx + 4.,
+                                bottom: mid - 1. + dy,
                             },
-                            brush,
-                            1.,
-                            null_mut(),
+                            &accent,
                         );
                     }
-                    label(title, deactivate.left, deactivate.right, &fg);
-                    if let Some(n) = workspace {
-                        let ws_left = deactivate.right + 8.;
-                        if button.left >= ws_left + 64. {
-                            label(&format!("WS  {:02}", n), ws_left, ws_left + 60., &accent);
-                        }
-                    }
                 }
-                label(clock, button.right.max(width - 76.), width - 8., &fg);
-                if width >= 480. {
-                    label(date, width - 165., width - 78., &muted);
+                label("Apps", button.left + 30., button.right - 5., &fg, true);
+            } else {
+                label("Apps", button.left, button.right, &fg, true);
+            }
+            let slots = status_slots(width, height);
+            if let Some(slot) = slots[0] {
+                label(clock, slot.left, slot.right, &fg, true);
+            }
+            if let Some(slot) = slots[1] {
+                label(date, slot.left, slot.right, &muted, false);
+            }
+            if let (Some(slot), Some(bat)) = (slots[2], battery) {
+                label(bat, slot.left, slot.right, &muted, false);
+            }
+            // Visible, but visually subordinate: no bright fill or warning icon.
+            if let Some((deactivate, title)) = deactivate_button(width, height) {
+                divider(deactivate.left - 5.);
+                if hot == Hot::Deactivate {
+                    tile(deactivate, &hover_surface, &rule);
                 }
-                if width >= 640. {
-                    if let Some(bat) = battery {
-                        label(bat, width - 251., width - 169., &muted);
-                    }
-                }
+                label(
+                    title,
+                    deactivate.left,
+                    deactivate.right,
+                    if hot == Hot::Deactivate { &fg } else { &muted },
+                    false,
+                );
             }
             let hr = target.EndDraw(null_mut(), null_mut());
             if hr < 0 {

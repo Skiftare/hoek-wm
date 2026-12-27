@@ -13,6 +13,7 @@ fn empty_and_sample_match_builtins() {
     assert_eq!(labeled.panel, builtin.panel);
     assert_eq!(labeled.launcher, builtin.launcher);
     assert_eq!(labeled.terminal, builtin.terminal);
+    assert_eq!(labeled.desktop, builtin.desktop);
     assert_eq!(labeled.rules, builtin.rules);
 }
 
@@ -167,7 +168,7 @@ fn missing_explicit_path_is_an_error_and_nothing_is_written() {
 fn supports_windows_utf8_bom_and_partial_tables() {
     let cfg = Config::from_toml("\u{feff}[panel]\nedge='bottom'").unwrap();
     assert_eq!(cfg.panel.edge, Edge::Bottom);
-    assert_eq!(cfg.panel.height_px, 30);
+    assert_eq!(cfg.panel.height_px, 38);
     assert_eq!(cfg.appearance.radius_px, 0);
 }
 
@@ -251,4 +252,64 @@ args=["\u0000"]"#
         ..TerminalConfig::default()
     };
     assert!(too_many.validate().is_err());
+}
+
+#[test]
+fn old_palette_is_migrated_only_when_all_legacy_colors_match() {
+    let old = r##"
+[appearance]
+radius_px = 4
+background = "#101419"
+foreground = "#e7ecf0"
+accent = "#72ded1"
+muted = "#95a0ad"
+"##;
+    let cfg = Config::from_toml(old).unwrap();
+    let mut defaults = AppearanceConfig::default();
+    defaults.radius_px = 4;
+    assert_eq!(cfg.appearance, defaults);
+    let custom = Config::from_toml(&old.replace("#101419", "#202020")).unwrap();
+    assert_eq!(custom.appearance.background, Rgb::new(32, 32, 32));
+    assert_eq!(custom.appearance.accent, Rgb::new(114, 222, 209));
+    let partial = Config::from_toml("[appearance]\naccent='#72ded1'").unwrap();
+    assert_eq!(partial.appearance.accent, Rgb::new(114, 222, 209));
+}
+
+#[test]
+fn desktop_changes_are_opt_in_and_only_bundled_wallpapers_are_valid() {
+    let c = Config::default();
+    assert!(c.layout.prevent_minimize);
+    assert!(!c.panel.enabled);
+    assert_eq!(c.desktop.wallpaper, Wallpaper::Keep);
+    assert_eq!(c.desktop.wallpaper.asset_name(), None);
+    for (name, wallpaper, asset) in [
+        ("graphite", Wallpaper::Graphite, "graphite.jpg"),
+        ("amber", Wallpaper::Amber, "amber.jpg"),
+        ("monolith", Wallpaper::Monolith, "monolith.jpg"),
+    ] {
+        let c = Config::from_toml(&format!(
+            "[desktop]\nwallpaper='{name}'\n[layout]\nprevent_minimize=false"
+        ))
+        .unwrap();
+        assert_eq!(c.desktop.wallpaper, wallpaper);
+        assert_eq!(c.desktop.wallpaper.asset_name(), Some(asset));
+        assert!(!c.panel.enabled);
+        assert!(!c.layout.prevent_minimize);
+    }
+    for bad in [
+        "../secret.jpg",
+        "https://example.com/image.jpg",
+        "unknown",
+        "",
+    ] {
+        assert!(Config::from_toml(&format!("[desktop]\nwallpaper='{bad}'")).is_err());
+    }
+    assert!(Config::from_toml("[desktop]\nhide_taskbar='true'").is_err());
+    assert!(Config::from_toml("[desktop]\nhide_taskbar=true").is_err());
+    assert!(
+        Config::from_toml("[panel]\nenabled=true")
+            .unwrap()
+            .panel
+            .enabled
+    );
 }
