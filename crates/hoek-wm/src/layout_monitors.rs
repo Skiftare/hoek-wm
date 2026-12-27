@@ -240,7 +240,7 @@ unsafe extern "system" fn collect(h:HMONITOR,_dc:HDC,_rect:*mut RECT,arg:LPARAM)
     out.push(m);1
 }
 unsafe fn raw_monitors()->Result<Vec<RawMonitor>,String>{
-    let mut out=Vec::new();
+    let mut out:Vec<RawMonitor>=Vec::new();
     if EnumDisplayMonitors(null_mut(),null(),Some(collect),(&mut out as *mut Vec<RawMonitor>) as LPARAM)==0
         || out.is_empty()
     {return Err("Windows monitor inventory is unavailable or invalid".into());}
