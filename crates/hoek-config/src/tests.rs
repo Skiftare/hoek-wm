@@ -614,7 +614,7 @@ fn theme_selection_resolves_existing_appearance_consumers_without_filling_missin
 
 #[test]
 fn custom_named_theme_toml_is_flat_validated_and_preserves_old_explicit_leaves() {
-    let c=Config::from_toml(r#"
+    let c=Config::from_toml(r##"
 [theme]
 preset="desk-warm"
 [theme.presets.desk-warm]
@@ -623,7 +623,7 @@ radius_px=3
 [appearance]
 radius_px=0
 foreground="#ababab"
-"#).unwrap();
+"##).unwrap();
     assert_eq!(c.appearance.background,Rgb::new(36,33,32));
     assert_eq!(c.appearance.radius_px,0);
     assert_eq!(c.appearance.foreground,Rgb::new(171,171,171));
