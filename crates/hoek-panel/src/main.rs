@@ -6,6 +6,10 @@ mod layout;
 mod monitor_model;
 #[cfg(any(windows, test))]
 mod quick_actions;
+#[cfg(any(windows, test))]
+mod widget_renderer;
+#[cfg(any(windows, test))]
+mod widget_panel_bridge;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]

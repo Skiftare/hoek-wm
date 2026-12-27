@@ -158,6 +158,7 @@ struct Snapshot {
     clock:String,
     date:String,
     battery:Option<String>,
+    widget_facts:crate::widget_panel_bridge::Facts,
 }
 unsafe fn read_snapshot(controller:&mut Option<Peer>)->Snapshot {
     if controller.is_none(){
@@ -168,11 +169,15 @@ unsafe fn read_snapshot(controller:&mut Option<Peer>)->Snapshot {
     let clock=format!("{:02}:{:02}",now.wHour,now.wMinute);
     let date=format!("{:04}-{:02}-{:02}",now.wYear,now.wMonth,now.wDay);
     let mut power:SYSTEM_POWER_STATUS=zeroed();
-    let battery=(GetSystemPowerStatus(&mut power)!=0 && power.BatteryFlag!=255 &&
+    let power_ok=GetSystemPowerStatus(&mut power)!=0;
+    let battery=(power_ok && power.BatteryFlag!=255 &&
         power.BatteryFlag&128==0 && power.BatteryLifePercent<=100)
         .then(||format!("BAT  {}%",power.BatteryLifePercent));
     if wm.is_null(){
-        return Snapshot{workspace:layout::WorkspaceView::Unknown,focused:None,clock,date,battery};
+        let workspace=layout::WorkspaceView::Unknown;
+        let widget_facts=crate::widget_panel_bridge::local_facts(false,workspace,None,
+            now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,power_ok,power.BatteryFlag,power.BatteryLifePercent);
+        return Snapshot{workspace,focused:None,clock,date,battery,widget_facts};
     }
     let backend=GetPropW(wm,wide("Hoek.DesktopBackend").as_ptr()) as usize;
     let active=GetPropW(wm,wide("Hoek.ActiveWorkspace").as_ptr()) as usize;
@@ -192,8 +197,13 @@ unsafe fn read_snapshot(controller:&mut Option<Peer>)->Snapshot {
         }else{None}
     }else{None};
     // Native desktop is a shared global fact. The current IPC does not
-    // report per-monitor managed counts, so the multi-host omits those.
-    Snapshot{workspace,focused,clock,date,battery}
+    // report per-monitor managed counts; no local count is invented. Verify
+    // the already-held controller peer again after scalar reads.
+    let peer_verified=controller.as_ref().is_some_and(|p|p.hwnd==wm&&p.live_window());
+    let (workspace,focused)=if peer_verified{(workspace,focused)}else{(layout::WorkspaceView::Unknown,None)};
+    let widget_facts=crate::widget_panel_bridge::local_facts(peer_verified,workspace,None,
+        now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,power_ok,power.BatteryFlag,power.BatteryLifePercent);
+    Snapshot{workspace,focused,clock,date,battery,widget_facts}
 }
 
 unsafe fn work_excludes(output:MonitorId,bar_rect:model::Rect,edge:model::Edge)->Result<bool,String> {
@@ -362,7 +372,7 @@ impl OwnedBar {
         let focused=status.focused.as_ref().filter(|(output,_)|*output==self.output).map(|(_,title)|title.as_str());
         for _ in 0..2 {
             match self.renderer.paint(self.hwnd,(w,h),d,&self.cfg,status.workspace,None,
-                focused,&status.clock,&status.date,status.battery.as_deref(),self.hot) {
+                focused,&status.clock,&status.date,status.battery.as_deref(),status.widget_facts,self.hot) {
                 Ok(())=>{
                     self.painted=true;
                     self.publish_ready()?;

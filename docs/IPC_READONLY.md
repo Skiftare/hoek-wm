@@ -186,3 +186,45 @@ geometry only) required before any activation of actual transport:
 
 No live native IPC tests or user-desktop access have occurred within
 this first slice.
+
+## Future 0.5.0 pure overview client assembly checkpoint
+
+`crates/hoek-core/src/overview_client.rs` adds a narrow canonical
+response parser and complete-snapshot assembler for the status/overview
+JSON above. It is not a native connection or runtime renderer.
+Only the trusted authenticated transport adapter may supply received
+frames; pure validation does not authenticate a peer.
+
+Start with ExpectedStatus (fresh caller-owned nonzero generation,
+expected instance, actual status request ID, optional minimum known
+revision for the same instance). OverviewAssembly::begin accepts only
+an available active verified catalog. Reserve one page at a time using
+strictly increasing nonzero request IDs and max 16 actual desktops.
+The non-Clone token contains the local generation, instance, revision,
+request ID and exact range, and cannot be supplied by wire. A stale
+token from an older assembly is rejected without consuming a newer
+pending request. A matched token with malformed/mixed response
+poisons and clears the assembly. A genuine same-revision too-large
+response permits a strictly smaller retry with a new request ID,
+otherwise fail closed.
+
+The decoder accepts only the existing exact field order/types,
+bounded arrays, canonical lowercase nonzero opaque IDs and
+numeric values, no extra/duplicated fields or trailing bytes. It
+compares every page's exact instance/revision/range/master desktop
+order/count/current/focus, monitor identity set and full physical
+topology. It checks signed rectangle bounds and monitor membership,
+duplicates across all pages, active managed tile counts and total
+geometry budget. `finish(self)` returns only a full
+`overview_model::Snapshot` which has passed its own validation; no
+partial geometry leaves the assembler, and missing pages fail.
+
+Tests exercise the actual pure server dispatcher serializer with
+256 native desktop IDs (16 per page), worst permitted 2048 abstract
+tiles with bounded retries, duplicate/missing/wrong-order pages,
+mixed revisions/instance/topology, invalid signed bounds/focus,
+stale local tokens and malformed canonical responses. This establishes
+pure model/decoder behavior only. The launcher private VerifiedGeometry
+seam must remain unavailable until exact authenticated transport,
+native geometry source and real interactive VM checks succeed. No mock
+or raw arbitrary frame can mint a production geometry authority.

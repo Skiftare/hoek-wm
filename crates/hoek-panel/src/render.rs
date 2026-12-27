@@ -1,6 +1,7 @@
 // Direct2D owns one HWND render target on the UI thread; DirectWrite handles text.
 // The DEFAULT target permits OS-selected acceleration and software fallback under RDP.
 use crate::layout::{deactivate_button,fit_title,menu,status_slots,window_slot,workspace_slot,Box2,Hot,WorkspaceView};
+use crate::{widget_panel_bridge::{Facts,PanelWidgetLayout,WidgetBridge},widget_renderer::Tone};
 use hoek_config::Config;
 use std::{
     mem::zeroed,
@@ -76,12 +77,13 @@ pub struct Renderer {
     format: Com<IDWriteTextFormat>,
     regular: Com<IDWriteTextFormat>,
     factory: Com<ID2D1Factory>,
+    widgets: WidgetBridge,
 }
 impl Renderer {
     /// Each AppBar owns a target/brush, but shares the same STA factory and
     /// immutable DirectWrite text formats. No per-monitor GPU process.
     pub fn fork(&self)->Self {
-        Self{target:None,format:self.format.clone(),regular:self.regular.clone(),factory:self.factory.clone()}
+        Self{target:None,format:self.format.clone(),regular:self.regular.clone(),factory:self.factory.clone(),widgets:WidgetBridge::new()}
     }
     pub fn new() -> Result<Self, i32> {
         unsafe {
@@ -135,6 +137,7 @@ impl Renderer {
                 format,
                 regular,
                 factory,
+                widgets:WidgetBridge::new(),
             })
         }
     }
@@ -178,6 +181,7 @@ impl Renderer {
         clock: &str,
         date: &str,
         battery: Option<&str>,
+        widget_facts: Facts,
         hot: Hot,
     ) -> Result<(), i32> {
         unsafe {
@@ -185,6 +189,15 @@ impl Renderer {
             if w == 0 || h == 0 {
                 return Ok(());
             }
+            // The future widget schema defines bottom placements only.
+            // Top-edge panels keep their existing native rendering. For a
+            // bottom panel use only disjoint free strips derived from the
+            // same native Apps/Deactivate geometry. No external packs.
+            let widget_layout=if cfg.panel.edge==hoek_config::Edge::Bottom {
+                PanelWidgetLayout::new(w,h,dpi,workspace,focused_title.is_some())
+            }else{None};
+            let widget_frame=widget_layout.as_ref()
+                .and_then(|layout|self.widgets.plan(layout.areas,dpi,widget_facts));
             if self.target.is_none() {
                 self.target = Some(self.create_target(hwnd, w, h, dpi)?);
             }
@@ -394,39 +407,72 @@ impl Renderer {
             } else {
                 label("Apps", button.left, button.right, &fg, true);
             }
-            // The center is read-only status: count and title are from the
-            // Hoek-managed active workspace, never from an invented task list.
-            if let Some(slot)=window_slot(width,height,workspace_count) {
-                if focused_title.is_some() || managed_count.is_some() {
-                    let mut text_left=slot.left;
-                    let mut text_right=slot.right;
-                    if let Some(count)=managed_count {
-                        if focused_title.is_none() {
-                            label(&format!("{} managed",count),slot.left,slot.right,&muted,false);
-                        } else if slot.right-slot.left>=235. {
-                            let count_left=slot.right-98.;
-                            label(&format!("{} managed",count),count_left,slot.right,&muted,false);
-                            text_right=count_left-8.;
-                        }
-                    }
-                    if let Some(title)=focused_title {
-                        let marker=3.;
-                        fill(Box2 {left:text_left+3.,right:text_left+3.+marker,top:slot.top+5.,bottom:slot.bottom-5.},&accent);
-                        // Label's clipped rectangle cannot obscure adjacent hit targets.
-                        text_left+=12.;
-                        label(&fit_title(title,text_right-text_left),text_left,text_right,&fg,true);
+            if let Some(layout)=widget_layout.as_ref(){
+                // Keep the existing host-only caption and date in their
+                // reserved rectangles. Widget context contains neither
+                // app title nor arbitrary manifest text.
+                if let (Some(slot),Some(title))=(layout.caption,focused_title){
+                    fill(Box2 {left:slot.left+3.,right:slot.left+6.,top:slot.top+5.,bottom:slot.bottom-5.},&accent);
+                    let left=slot.left+12.;
+                    label(&fit_title(title,slot.right-left),left,slot.right,&fg,true);
+                }
+                if let Some(slot)=layout.date{label(date,slot.left,slot.right,&muted,false);}
+                if let Some(frame)=widget_frame.as_ref(){
+                    // The plan uses physical pixels, D2D target uses the
+                    // actual per-HWND DPI. Convert its text rectangle once.
+                    // Preserve the user's already-resolved appearance:
+                    // map trusted semantic tones to existing panel colors;
+                    // never overwrite panel background or user palette.
+                    let inv=96./dpi as f32;
+                    for item in &frame.items{
+                        let b=item.text_bounds;
+                        let box_dip=D2D1_RECT_F{left:b.x as f32*inv,top:b.y as f32*inv,
+                            right:(b.x+b.width) as f32*inv,bottom:(b.y+b.height) as f32*inv};
+                        let c=match item.tone{Tone::Normal=>&fg,Tone::Muted=>&muted,Tone::Warning=>&accent};
+                        ink.SetColor(c);
+                        let chars:Vec<u16>=item.text.encode_utf16().collect();
+                        target.DrawText(chars.as_ptr(),chars.len() as u32,self.regular.0,&box_dip,
+                            brush,D2D1_DRAW_TEXT_OPTIONS_CLIP,DWRITE_MEASURING_MODE_NATURAL);
                     }
                 }
-            }
-            let slots = status_slots(width, height,workspace_count);
-            if let Some(slot) = slots[0] {
-                label(clock, slot.left, slot.right, &fg, true);
-            }
-            if let Some(slot) = slots[1] {
-                label(date, slot.left, slot.right, &muted, false);
-            }
-            if let (Some(slot), Some(bat)) = (slots[2], battery) {
-                label(bat, slot.left, slot.right, &muted, false);
+                // Failed/too-small geometry or unavailable registry never
+                // widens a slot or draws over the two native controls.
+            }else{
+                // The center is read-only status: count and title are from the
+                // Hoek-managed active workspace, never from an invented task list.
+                if let Some(slot)=window_slot(width,height,workspace_count) {
+                    if focused_title.is_some() || managed_count.is_some() {
+                        let mut text_left=slot.left;
+                        let mut text_right=slot.right;
+                        if let Some(count)=managed_count {
+                            if focused_title.is_none() {
+                                label(&format!("{} managed",count),slot.left,slot.right,&muted,false);
+                            } else if slot.right-slot.left>=235. {
+                                let count_left=slot.right-98.;
+                                label(&format!("{} managed",count),count_left,slot.right,&muted,false);
+                                text_right=count_left-8.;
+                            }
+                        }
+                        if let Some(title)=focused_title {
+                            let marker=3.;
+                            fill(Box2 {left:text_left+3.,right:text_left+3.+marker,top:slot.top+5.,bottom:slot.bottom-5.},&accent);
+                            // Label's clipped rectangle cannot obscure adjacent hit targets.
+                            text_left+=12.;
+                            label(&fit_title(title,text_right-text_left),text_left,text_right,&fg,true);
+                        }
+                    }
+                }
+                let slots = status_slots(width, height,workspace_count);
+                if let Some(slot) = slots[0] {
+                    label(clock, slot.left, slot.right, &fg, true);
+                }
+                if let Some(slot) = slots[1] {
+                    label(date, slot.left, slot.right, &muted, false);
+                }
+                if let (Some(slot), Some(bat)) = (slots[2], battery) {
+                    label(bat, slot.left, slot.right, &muted, false);
+                }
+
             }
             // Visible, but visually subordinate: no bright fill or warning icon.
             if let Some((deactivate, title)) = deactivate_button(width, height) {

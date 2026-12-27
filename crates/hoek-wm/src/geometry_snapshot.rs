@@ -7,6 +7,12 @@
 use hoek_core::{overview_model as om, protocol_model as pm, Rect};
 use std::collections::{BTreeMap,BTreeSet};
 
+// Future owner-thread publisher is compiled only in tests until native
+// ACL/GUI/endpoint qualification. No production transport is started.
+#[cfg(test)]
+#[path="snapshot_publisher.rs"]
+pub(crate) mod publisher;
+
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) enum Unavailable {
     BackendUnknown,

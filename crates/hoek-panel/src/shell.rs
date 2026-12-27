@@ -728,7 +728,8 @@ impl Panel {
         let clock = format!("{:02}:{:02}", now.wHour, now.wMinute);
         let date = format!("{:04}-{:02}-{:02}", now.wYear, now.wMonth, now.wDay);
         let mut power: SYSTEM_POWER_STATUS = zeroed();
-        let battery = if GetSystemPowerStatus(&mut power) != 0
+        let power_ok=GetSystemPowerStatus(&mut power)!=0;
+        let battery = if power_ok
             && power.BatteryFlag != 255
             && power.BatteryFlag & 128 == 0
             && power.BatteryLifePercent <= 100
@@ -771,6 +772,16 @@ impl Panel {
                 } else {None}
             } else {None}
         };
+        // Reconfirm the exact already-held peer after reading scalar
+        // properties. Never pass stale manager facts from a recycled or
+        // vanished HWND to the renderer. No additional status source.
+        let peer_verified=!wm.is_null()&&self.controller.as_ref()
+            .is_some_and(|peer|peer.hwnd==wm&&peer.live_window());
+        let (workspace,managed_count,focused_title)=if peer_verified{
+            (workspace,managed_count,focused_title)
+        }else{(layout::WorkspaceView::Unknown,None,None)};
+        let widget_facts=crate::widget_panel_bridge::local_facts(peer_verified,workspace,managed_count,
+            now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,power_ok,power.BatteryFlag,power.BatteryLifePercent);
         // One reconstruction on device loss; no busy retry loop if the adapter is gone.
         for _ in 0..2 {
             match renderer.paint(
@@ -784,6 +795,7 @@ impl Panel {
                 &clock,
                 &date,
                 battery.as_deref(),
+                widget_facts,
                 self.hot,
             ) {
                 Ok(()) => return Ok(()),

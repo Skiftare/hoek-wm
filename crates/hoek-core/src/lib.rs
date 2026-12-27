@@ -6,6 +6,7 @@ pub mod overview_model;
 pub mod protocol_model;
 pub mod wire_frame;
 pub mod read_only_ipc;
+pub mod overview_client;
 pub mod module_manifest;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct WindowId(pub u64);
