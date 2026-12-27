@@ -66,7 +66,11 @@ unsafe extern "system" fn host_proc(hwnd:HWND,msg:UINT,w:WPARAM,l:LPARAM)->LRESU
         WM_SETTINGCHANGE=>notify(EV_POSITION_ALL,null_mut(),0),
         WM_TIMECHANGE|WM_POWERBROADCAST=>{notify(EV_CLOCK,null_mut(),0);1}
         WM_TIMER if w==1=>notify(EV_CLOCK,null_mut(),0),
-        WM_CLOSE=>{DestroyWindow(hwnd);0}
+        // Keep the unique stop HWND discoverable until message_loop has
+        // released every AppBar and state destructor has finished. Native
+        // close_component waits for the verified host process, not a vanished
+        // controller HWND while its work-area reservations are still live.
+        WM_CLOSE=>{PostQuitMessage(0);0}
         WM_DESTROY=>{
             KillTimer(hwnd,1);
             for key in [HOST_PROTOCOL,HOST_GENERATION,HOST_EXPECTED,HOST_READY_COUNT,HOST_COVERAGE] {
