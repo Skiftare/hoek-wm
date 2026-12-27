@@ -2,6 +2,10 @@
 // native notification into a posted action. The message loop exclusively owns
 // Panel; no mutable Rust reference is installed in window userdata.
 use crate::{layout, render::Renderer};
+#[path="monitor_native.rs"]
+mod monitor_native;
+#[path="multi_host.rs"]
+mod multi_host;
 use hoek_config::{Config, Edge};
 use std::{
     io,
@@ -234,7 +238,7 @@ pub fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    let cfg = hoek_config::load(path.as_deref()).map_err(|e| e.to_string())?;
+    let mut cfg = hoek_config::load(path.as_deref()).map_err(|e| e.to_string())?;
     if !cfg.panel.enabled {
         return Ok(());
     }
@@ -256,6 +260,37 @@ pub fn run() -> Result<(), String> {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() &&
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).is_null() {
             SetProcessDPIAware();
+        }
+        // Phase A: explicit all scope or an explicit resolved extra monitor
+        // uses the new keep-native host. Primary defaults retain the 0.1.x ABI.
+        let prefs=cfg.panel.monitor_prefs();
+        if prefs.scope==hoek_config::PanelScope::All || !prefs.monitors.is_empty() {
+            let topology=monitor_native::snapshot(&cfg,&prefs,GetModuleHandleW(null()))?;
+            let extra=topology.monitors().any(|m|!m.primary &&
+                matches!(m.policy,crate::monitor_model::PanelPolicy::Enabled{..}));
+            if prefs.scope==hoek_config::PanelScope::All || extra {
+                if cfg.desktop.replace_taskbar {
+                    return Err("Phase A multi-monitor panels require native Windows taskbars to stay unchanged.".into());
+                }
+                return multi_host::run(cfg,path,prefs,topology,_singleton);
+            }
+            // Primary-only effective rules preserve the legacy primary panel
+            // and its single-panel replacement readiness semantics.
+            let primary=topology.monitors().find(|m|m.primary).ok_or("Missing primary display.")?;
+            match primary.policy {
+                crate::monitor_model::PanelPolicy::Disabled=>{
+                    if cfg.desktop.replace_taskbar{return Err("Resolved primary panel is disabled.".into());}
+                    return Ok(());
+                }
+                crate::monitor_model::PanelPolicy::Enabled{edge,height_dip}=>{
+                    cfg.panel.edge=match edge{crate::monitor_model::Edge::Top=>Edge::Top,
+                        crate::monitor_model::Edge::Bottom=>Edge::Bottom};
+                    cfg.panel.height_px=height_dip;
+                    if cfg.desktop.replace_taskbar && cfg.panel.edge!=Edge::Bottom {
+                        return Err("Resolved primary panel must be enabled at the bottom for replacement.".into());
+                    }
+                }
+            }
         }
         let hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
         if hr < 0 {

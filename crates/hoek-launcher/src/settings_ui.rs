@@ -1,7 +1,7 @@
 //! Native modal desktop settings. All mutations go through the shared
 //! SettingsEditor transaction only after an explicit Apply button press.
 use super::*;
-use hoek_config::{DesktopSettings, Edge, KeyboardProfile, SettingsEditor, TaskbarMode, Wallpaper};
+use hoek_config::{DesktopSettings, Edge, KeyboardProfile, PanelScope, SettingsEditor, TaskbarMode, Wallpaper};
 
 const SETTINGS_CLASS:&str="HoekDesktopSettingsWindow";
 const S_ACTION:u32=WM_APP+62;
@@ -19,11 +19,49 @@ const S_MODE:i32=311;
 const S_WORK_LABEL:i32=312;
 const S_KEY_LABEL:i32=314;
 const S_KEY:i32=315;
+const S_SCOPE_LABEL:i32=316;
+const S_SCOPE:i32=317;
+const DEFAULT_INFO:&str="Apply then reactivate. Per-monitor rules are advanced config.toml settings. Native desktops required. Hoek Mod uses left Win; right Win stays native. F24 needs external mapping. Custom bindings preserved.";
+const ALL_INFO:&str="All monitors keeps Windows taskbars in Phase A. Replacement is unavailable. Per-monitor rules: config.toml. Apply then reactivate.";
+const ALL_REPLACE_CONFLICT:&str="All monitors keeps native Windows taskbars in Phase A. Uncheck Replace Windows taskbar or select Primary monitor before Apply.";
+const BASIC_REPLACE_CONFLICT:&str="Taskbar replacement requires an enabled bottom panel. Uncheck replacement or select Bottom and enable panel.";
+
+fn replacement_conflict(panel_enabled:bool,edge:Edge,scope:PanelScope,replace:bool)->Option<&'static str>{
+    if !replace {return None;}
+    if scope==PanelScope::All {return Some(ALL_REPLACE_CONFLICT);}
+    if !panel_enabled || edge!=Edge::Bottom {return Some(BASIC_REPLACE_CONFLICT);}
+    None
+}
+
+unsafe fn read_scope(h:HWND)->Result<PanelScope,String>{
+    match SendMessageW(GetDlgItem(h,S_SCOPE),CB_GETCURSEL,0,0) {
+        0=>Ok(PanelScope::Primary),1=>Ok(PanelScope::All),
+        _=>Err("Select panel scope.".into()),
+    }
+}
+
+unsafe fn read_edge(h:HWND)->Result<Edge,String>{
+    match SendMessageW(GetDlgItem(h,S_EDGE),CB_GETCURSEL,0,0) {
+        0=>Ok(Edge::Bottom),1=>Ok(Edge::Top),
+        _=>Err("Select panel position.".into()),
+    }
+}
+
+/// Show incompatibility immediately without mutating a checkbox, combo,
+/// config snapshot or active shell state. Apply independently revalidates.
+unsafe fn refresh_info(h:HWND){
+    let (Ok(scope),Ok(edge))=(read_scope(h),read_edge(h)) else{return;};
+    let enabled=SendMessageW(GetDlgItem(h,S_PANEL),BM_GETCHECK,0,0)==1;
+    let replace=SendMessageW(GetDlgItem(h,S_REPLACE),BM_GETCHECK,0,0)==1;
+    let notice=replacement_conflict(enabled,edge,scope,replace).unwrap_or(
+        if scope==PanelScope::All {ALL_INFO}else{DEFAULT_INFO}
+    );
+    set_text(h,S_INFO,notice);
+}
 
 unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
-    let edge=match SendMessageW(GetDlgItem(h,S_EDGE),CB_GETCURSEL,0,0){
-        0=>Edge::Bottom,1=>Edge::Top,_=>return Err("Select panel position.".into()),
-    };
+    let edge=read_edge(h)?;
+    let panel_scope=read_scope(h)?;
     let wallpaper=match SendMessageW(GetDlgItem(h,S_WALL),CB_GETCURSEL,0,0){
         0=>Wallpaper::Keep,1=>Wallpaper::Graphite,2=>Wallpaper::Amber,3=>Wallpaper::Monolith,
         _=>return Err("Select a wallpaper.".into()),
@@ -37,10 +75,10 @@ unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
         0=>KeyboardProfile::Stock,1=>KeyboardProfile::HoekMod,2=>KeyboardProfile::F24Mod,
         _=>return Err("Select keyboard profile.".into()),
     };
-    if replace_taskbar && (!panel_enabled || edge!=Edge::Bottom){
-        return Err("Taskbar replacement requires an enabled bottom panel. Uncheck replacement or select Bottom and enable panel.".into());
+    if let Some(reason)=replacement_conflict(panel_enabled,edge,panel_scope,replace_taskbar){
+        return Err(reason.into());
     }
-    Ok(DesktopSettings{panel_enabled,panel_edge:edge,replace_taskbar,taskbar_mode,wallpaper,keyboard_profile})
+    Ok(DesktopSettings{panel_enabled,panel_edge:edge,panel_scope,replace_taskbar,taskbar_mode,wallpaper,keyboard_profile})
 }
 unsafe fn add_combo(h:HWND,id:i32,items:&[&str],selected:usize)->Result<(),String>{
     let combo=GetDlgItem(h,id);
@@ -63,8 +101,14 @@ unsafe fn layout(h:HWND){
     let title_h=dip(if compact{34}else{48},dpi);
     pos(S_TITLE,g,y,w,title_h);y+=title_h+dip(2,dpi);
     pos(S_PANEL,g,y,w,line);y+=line+g/2;
-    pos(S_EDGE_LABEL,g,y,w,line);y+=line;
-    pos(S_EDGE,g,y,w,dip(132,dpi));y+=line+g/2;
+    // Place scope and edge side by side to avoid another vertical row on
+    // small laptop work areas. The scope field does not replace advanced
+    // device-specific TOML rules.
+    let scope_split=(w-g).max(2)/2;
+    pos(S_EDGE_LABEL,g,y,scope_split,line);
+    pos(S_SCOPE_LABEL,g+scope_split+g,y,w-scope_split-g,line);y+=line;
+    pos(S_EDGE,g,y,scope_split,dip(132,dpi));
+    pos(S_SCOPE,g+scope_split+g,y,w-scope_split-g,dip(132,dpi));y+=line+g/2;
     // Replacement is an explicit opt-in, separate from the selected behavior.
     let mode_left=(w*43/100).max(dip(120,dpi)).min((w-g).max(1));
     pos(S_REPLACE,g,y,mode_left-g/2,line);
@@ -91,7 +135,7 @@ unsafe fn scale_font(h:HWND)->Font{
         CreateFontIndirectW(&metrics.lfMessageFont)
     }else{null_mut()};
     let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
-    for id in S_TITLE..=S_KEY{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    for id in S_TITLE..=S_SCOPE{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
     Font(f)
 }
 unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -101,7 +145,14 @@ unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_NCDESTROY=>{SetWindowLongPtrW(h,GWLP_USERDATA,0);}
         WM_COMMAND=>{
             let id=(w&0xffff) as i32;
-            if (w>>16) as u16==BN_CLICKED as u16 && matches!(id,S_APPLY|S_CANCEL){PostMessageW(h,S_ACTION,id as usize,0);}
+            let code=(w>>16) as u16;
+            if code==BN_CLICKED as u16 && matches!(id,S_APPLY|S_CANCEL){
+                PostMessageW(h,S_ACTION,id as usize,0);
+            }else if (code==BN_CLICKED as u16 && matches!(id,S_PANEL|S_REPLACE))
+                || (code==CBN_SELCHANGE as u16 && matches!(id,S_EDGE|S_SCOPE))
+            {
+                refresh_info(h);
+            }
             return 0;
         }
         WM_CTLCOLORSTATIC|WM_CTLCOLORBTN|WM_CTLCOLOREDIT|WM_CTLCOLORLISTBOX if !theme.is_null()=>{
@@ -161,6 +212,8 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         let panel=control(h,S_PANEL,"BUTTON","Enable Hoek panel",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
         control(h,S_EDGE_LABEL,"STATIC","Panel position",0)?;
         control(h,S_EDGE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
+        control(h,S_SCOPE_LABEL,"STATIC","Panel scope",0)?;
+        control(h,S_SCOPE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         let replace=control(h,S_REPLACE,"BUTTON","Replace Windows taskbar",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
         control(h,S_MODE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         control(h,S_WORK_LABEL,"STATIC","Workspaces: native Windows desktops (supported OS required)",0)?;
@@ -168,7 +221,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         control(h,S_KEY,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
         control(h,S_WALL_LABEL,"STATIC","Bundled wallpaper (original restored on deactivation)",0)?;
         control(h,S_WALL,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
-        control(h,S_INFO,"STATIC","Apply then reactivate. Replacement needs an enabled bottom panel. Native desktop support is required; no legacy fallback. Hoek Mod consumes left Win; right Win stays native. F24 requires an external mapping. Custom bindings are preserved.",0)?;
+        control(h,S_INFO,"STATIC",DEFAULT_INFO,0)?;
         control(h,S_APPLY,"BUTTON","Apply",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         control(h,S_CANCEL,"BUTTON","Cancel",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         SendMessageW(panel,BM_SETCHECK,settings.panel_enabled as usize,0);
@@ -178,12 +231,14 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
         let keyboard=match settings.keyboard_profile {KeyboardProfile::Stock=>0,KeyboardProfile::HoekMod=>1,KeyboardProfile::F24Mod=>2};
         add_combo(h,S_KEY,&["Stock (registered hotkeys)","Hoek Mod (left Win)","F24 Mod (external mapping)"],keyboard)?;
         add_combo(h,S_EDGE,&["Bottom","Top"],if settings.panel_edge==Edge::Bottom{0}else{1})?;
+        add_combo(h,S_SCOPE,&["Primary monitor","All monitors"],if settings.panel_scope==PanelScope::Primary{0}else{1})?;
         let wallpaper=match settings.wallpaper{Wallpaper::Keep=>0,Wallpaper::Graphite=>1,Wallpaper::Amber=>2,Wallpaper::Monolith=>3};
         add_combo(h,S_WALL,&["Keep current wallpaper","Graphite","Amber","Monolith"],wallpaper)?;
+        refresh_info(h);
         current_font=scale_font(h);layout(h);
         EnableWindow(owner,0);let _reenable=Owner(owner);
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);SetFocus(panel);
-        let order=[S_PANEL,S_EDGE,S_REPLACE,S_MODE,S_KEY,S_WALL,S_APPLY,S_CANCEL];
+        let order=[S_PANEL,S_EDGE,S_SCOPE,S_REPLACE,S_MODE,S_KEY,S_WALL,S_APPLY,S_CANCEL];
         let mut msg:MSG=std::mem::zeroed();
         while IsWindow(h)!=0{
             let next=GetMessageW(&mut msg,null_mut(),0,0);
@@ -191,7 +246,7 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
             if next==0{PostQuitMessage(msg.wParam as i32);return Ok(false);}
             let key=if msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
             let focus=GetFocus();let id=GetDlgCtrlID(focus);
-            let dropped=matches!(id,S_EDGE|S_MODE|S_KEY|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
+            let dropped=matches!(id,S_EDGE|S_SCOPE|S_MODE|S_KEY|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
             if key==VK_ESCAPE&&!dropped{return Ok(false);}
             if key==VK_TAB&&!dropped{
                 let idx=order.iter().position(|&i|i==id).unwrap_or(0);
@@ -217,5 +272,19 @@ pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,S
             TranslateMessage(&msg);DispatchMessageW(&msg);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn all_scope_conflict_is_explicit_and_never_implicitly_unchecked(){
+        assert_eq!(replacement_conflict(true,Edge::Bottom,PanelScope::All,true),Some(ALL_REPLACE_CONFLICT));
+        assert_eq!(replacement_conflict(true,Edge::Bottom,PanelScope::All,false),None);
+        assert_eq!(replacement_conflict(true,Edge::Bottom,PanelScope::Primary,true),None);
+        assert_eq!(replacement_conflict(false,Edge::Bottom,PanelScope::Primary,true),Some(BASIC_REPLACE_CONFLICT));
+        assert_eq!(replacement_conflict(true,Edge::Top,PanelScope::Primary,true),Some(BASIC_REPLACE_CONFLICT));
+        assert_eq!(replacement_conflict(false,Edge::Top,PanelScope::All,false),None);
     }
 }

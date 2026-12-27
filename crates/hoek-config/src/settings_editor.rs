@@ -3,7 +3,7 @@
 //! TOML syntax/trivia are retained by toml_edit rather than reserialization.
 //! External editors that ignore locks can still race a filesystem rename,
 //! so recheck the file immediately before atomic replacement.
-use crate::{default_path, Config, ConfigError, Edge, KeyboardProfile, TaskbarMode, Wallpaper};
+use crate::{default_path, Config, ConfigError, Edge, KeyboardProfile, PanelScope, TaskbarMode, Wallpaper};
 use std::io::{self, Read, Write};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 pub struct DesktopSettings {
     pub panel_enabled: bool,
     pub panel_edge: Edge,
+    pub panel_scope: PanelScope,
     pub replace_taskbar: bool,
     pub taskbar_mode: TaskbarMode,
     pub wallpaper: Wallpaper,
@@ -27,6 +28,7 @@ impl From<&Config> for DesktopSettings {
         Self {
             panel_enabled: c.panel.enabled,
             panel_edge: c.panel.edge,
+            panel_scope: c.panel.scope,
             replace_taskbar: c.desktop.replace_taskbar,
             taskbar_mode: c.desktop.taskbar_mode,
             wallpaper: c.desktop.wallpaper,
@@ -135,6 +137,7 @@ impl SettingsEditor {
         let mut desired = self.config.clone();
         desired.panel.enabled = settings.panel_enabled;
         desired.panel.edge = settings.panel_edge;
+        desired.panel.scope = settings.panel_scope;
         desired.desktop.replace_taskbar = settings.replace_taskbar;
         desired.desktop.taskbar_mode = settings.taskbar_mode;
         desired.desktop.wallpaper = settings.wallpaper;
@@ -154,6 +157,12 @@ impl SettingsEditor {
             set_value(&mut doc, &["panel"], "edge", match settings.panel_edge {
                 Edge::Top => "top",
                 Edge::Bottom => "bottom",
+            }.into())?;
+        }
+        if previous.panel_scope != settings.panel_scope {
+            set_value(&mut doc, &["panel"], "scope", match settings.panel_scope {
+                PanelScope::Primary => "primary",
+                PanelScope::All => "all",
             }.into())?;
         }
         if previous.replace_taskbar != settings.replace_taskbar {
@@ -507,5 +516,110 @@ mod profile_settings_tests {
         value.keyboard_profile = KeyboardProfile::HoekMod;
         assert!(editor.apply(value).unwrap_err().to_string().contains("emergency quit"));
         assert_eq!(fs::read_to_string(&p).unwrap(), source);
+    }
+}
+
+#[cfg(test)]
+mod monitor_pref_settings_tests {
+    use super::*;
+    use crate::monitor_prefs::MonitorObservation;
+
+    #[test]
+    fn unrelated_apply_preserves_monitor_rules_comments_and_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let source = "\u{feff}# my laptop and desktop\n[panel]\nenabled=true # master\nscope='all' # desk setup\nedge='bottom'\n[[panel.monitors]]\nselector = 'primary' # dynamic\nheight_px=41\n[[panel.monitors]]\nselector = 'device:fixture-secondary' # known screen\nenabled=false # intentional\n[desktop]\nwallpaper='keep'\n";
+        fs::write(&path, source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&path)).unwrap();
+        let before=editor.config.panel.clone();
+        assert_eq!(before.scope,PanelScope::All);
+        assert_eq!(before.monitors.len(),2);
+        let mut settings=editor.settings();
+        settings.wallpaper=Wallpaper::Amber;
+        editor.apply(settings).unwrap();
+        let final_text=fs::read_to_string(&path).unwrap();
+        assert!(final_text.starts_with('\u{feff}'));
+        for preserved in ["# my laptop and desktop","enabled=true # master","scope='all' # desk setup",
+            "selector = 'primary' # dynamic","height_px=41",
+            "selector = 'device:fixture-secondary' # known screen","enabled=false # intentional"]
+        {
+            assert!(final_text.contains(preserved),"missing {preserved}: {final_text}");
+        }
+        let updated=Config::from_toml(&final_text).unwrap();
+        assert_eq!(updated.panel,before);
+        assert_eq!(updated.desktop.wallpaper,Wallpaper::Amber);
+    }
+
+    #[test]
+    fn old_gui_cannot_enable_replacement_for_all_scope_and_does_not_write() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("config.toml");
+        let source="# phase A\n[panel]\nenabled=true\nscope='all'\n[[panel.monitors]]\nselector='primary'\nheight_px=40\n";
+        fs::write(&path,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&path)).unwrap();
+        let mut settings=editor.settings();
+        settings.replace_taskbar=true;
+        settings.taskbar_mode=TaskbarMode::AutoHide;
+        assert!(editor.apply(settings).unwrap_err().to_string().contains("Phase A"));
+        assert_eq!(fs::read_to_string(&path).unwrap(),source);
+        assert!(!editor.settings().replace_taskbar);
+        assert_eq!(editor.config.panel.scope,PanelScope::All);
+    }
+
+    #[test]
+    fn master_disable_does_not_erase_a_saved_device_enable_rule() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("config.toml");
+        let source="[panel]\nenabled=true\nscope='primary'\n[[panel.monitors]]\nselector='device:second'\nenabled=true # extra screen\n";
+        fs::write(&path,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&path)).unwrap();
+        let observations=[
+            MonitorObservation{runtime_id:1,stable_path:Some("first".into()),primary:true,dpi:96},
+            MonitorObservation{runtime_id:2,stable_path:Some("second".into()),primary:false,dpi:144},
+        ];
+        assert!(editor.config.panel.monitor_prefs().resolve(&editor.config.panel,&observations)
+            .unwrap().panels.iter().all(|p|p.enabled));
+        let mut settings=editor.settings();
+        settings.panel_enabled=false;
+        editor.apply(settings).unwrap();
+        let saved=fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("enabled=true # extra screen"));
+        assert_eq!(editor.config.panel.monitors[0].enabled,Some(true));
+        assert!(editor.config.panel.monitor_prefs().resolve(&editor.config.panel,&observations)
+            .unwrap().panels.iter().all(|p|!p.enabled));
+    }
+}
+
+#[cfg(test)]
+mod scope_apply_tests {
+    use super::*;
+    #[test]
+    fn scope_change_with_checked_replacement_is_rejected_until_explicitly_unchecked() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("config.toml");
+        let source="# scope preference\n[panel]\nenabled=true\nscope='primary' # keep comment\n[[panel.monitors]]\nselector='primary'\nheight_px=41 # advanced rule\n[desktop]\nreplace_taskbar=true # opt in\n";
+        fs::write(&path,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&path)).unwrap();
+        let mut settings=editor.settings();
+        assert_eq!(settings.panel_scope,PanelScope::Primary);
+        assert!(settings.replace_taskbar);
+        settings.panel_scope=PanelScope::All;
+        assert!(editor.apply(settings).unwrap_err().to_string().contains("Phase A"));
+        assert_eq!(fs::read_to_string(&path).unwrap(),source);
+        assert_eq!(editor.settings().panel_scope,PanelScope::Primary);
+        assert!(editor.settings().replace_taskbar);
+
+        // Only a second explicit Apply after the user unchecks replacement
+        // changes both leaves. Preserve advanced per-monitor rules verbatim.
+        settings.replace_taskbar=false;
+        editor.apply(settings).unwrap();
+        let saved=fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# keep comment"));
+        assert!(saved.contains("selector='primary'"));
+        assert!(saved.contains("height_px=41 # advanced rule"));
+        assert!(saved.contains("# opt in"));
+        assert_eq!(editor.settings().panel_scope,PanelScope::All);
+        assert!(!editor.settings().replace_taskbar);
+        assert_eq!(editor.config.panel.monitors.len(),1);
     }
 }

@@ -171,9 +171,15 @@ pub enum Edge {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PanelConfig {
+    /// Master switch: per-monitor rules cannot override false.
     pub enabled: bool,
     pub edge: Edge,
     pub height_px: u16,
+    /// Phase A defaults to the previous primary-only panel.
+    pub scope: PanelScope,
+    /// Durable primary/verified CCD device selectors; never runtime handles or
+    /// volatile display numbers. Disconnected rules remain in the file.
+    pub monitors: Vec<MonitorRule>,
 }
 
 impl Default for PanelConfig {
@@ -182,6 +188,19 @@ impl Default for PanelConfig {
             enabled: false,
             edge: Edge::Bottom,
             height_px: 38,
+            scope: PanelScope::Primary,
+            monitors: Vec::new(),
+        }
+    }
+}
+
+impl PanelConfig {
+    /// Snapshot of the pure monitor preferences used by the future panel
+    /// host. The runtime adapter owns discovery and AppBar/recovery readiness.
+    pub fn monitor_prefs(&self) -> MonitorPrefs {
+        MonitorPrefs {
+            scope: self.scope,
+            monitors: self.monitors.clone(),
         }
     }
 }
@@ -406,10 +425,8 @@ impl Config {
             self.appearance.radius_px <= 32,
             "appearance.radius_px: expected 0..32",
         )?;
-        ensure(
-            (20..=96).contains(&self.panel.height_px),
-            "panel.height_px: expected 20..96",
-        )?;
+        self.panel.monitor_prefs().validate(&self.panel)
+            .map_err(|e| ConfigError(e.to_string()))?;
         ensure(
             (1..=64).contains(&self.launcher.max_results),
             "launcher.max_results: expected 1..64",
@@ -417,6 +434,25 @@ impl Config {
         self.terminal.validate()?;
         ensure(!self.desktop.replace_taskbar || (self.panel.enabled && self.panel.edge == Edge::Bottom),
             "desktop.replace_taskbar: requires panel.enabled=true and panel.edge=bottom")?;
+        if self.desktop.replace_taskbar {
+            // Phase A: do not infer multi-monitor native taskbar replacement.
+            // Runtime must still require a supported actual topology and the
+            // resolved primary AppBar ready before performing any mutation.
+            ensure(self.panel.scope == PanelScope::Primary,
+                "desktop.replace_taskbar: panel.scope=all is unsupported in Phase A; keep native taskbars")?;
+            for (index, rule) in self.panel.monitors.iter().enumerate() {
+                if rule.selector == "primary" {
+                    ensure(rule.enabled != Some(false) && rule.edge != Some(Edge::Top),
+                        format!("desktop.replace_taskbar: panel.monitors[{index}] disables or moves the primary panel to top"))?;
+                } else {
+                    // A device rule may name a secondary output at any future
+                    // topology; explicit activation of another device must
+                    // not coexist with the old single-panel replacement.
+                    ensure(rule.enabled != Some(true),
+                        format!("desktop.replace_taskbar: panel.monitors[{index}] enables a device-specific panel; unsupported in Phase A"))?;
+                }
+            }
+        }
         ensure(self.rules.len() <= 256, "rules: maximum 256 entries")?;
         for (i, rule) in self.rules.iter().enumerate() {
             ensure(
@@ -807,6 +843,10 @@ fn vk(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests;
 
+
+// Future Phase A resolver, separate from runtime/native AppBar handling.
+pub mod monitor_prefs;
+pub use monitor_prefs::{MonitorPrefs, MonitorRule, PanelScope};
 
 mod settings_editor;
 pub use settings_editor::{DesktopSettings, SettingsEditor};

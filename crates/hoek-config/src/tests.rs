@@ -507,3 +507,91 @@ fn native_workspace_backend_is_default_and_no_artificial_fallback_is_configurabl
         assert!(Config::from_toml(&format!("[desktop]\nworkspace_backend='{invalid}'")).is_err());
     }
 }
+
+#[test]
+fn phase_a_monitor_preferences_are_optional_and_keep_old_primary_defaults() {
+    let c=Config::from_toml("[panel]\nenabled=true\nedge='bottom'\nheight_px=40").unwrap();
+    assert_eq!(c.panel.scope,PanelScope::Primary);
+    assert!(c.panel.monitors.is_empty());
+    assert_eq!(c.panel.monitor_prefs(),MonitorPrefs::default());
+    let resolved=c.panel.monitor_prefs().resolve(&c.panel,&[
+        monitor_prefs::MonitorObservation{runtime_id:10,stable_path:Some("fixture-a".into()),primary:true,dpi:96},
+        monitor_prefs::MonitorObservation{runtime_id:20,stable_path:Some("fixture-b".into()),primary:false,dpi:144},
+    ]).unwrap();
+    assert!(resolved.panels[0].enabled);
+    assert!(!resolved.panels[1].enabled);
+    assert_eq!(resolved.panels[0].height_dip,40);
+    assert_eq!(resolved.panels[1].dpi,144);
+}
+
+#[test]
+fn phase_a_toml_per_monitor_rules_resolve_and_master_off_is_final() {
+    let text=r#"
+[panel]
+enabled=true
+scope="all"
+edge="bottom"
+height_px=38
+[[panel.monitors]]
+selector="primary"
+height_px=41
+[[panel.monitors]]
+selector="device:fixture-secondary"
+enabled=false
+edge="top"
+"#;
+    let c=Config::from_toml(text).unwrap();
+    assert_eq!(c.panel.scope,PanelScope::All);
+    assert_eq!(c.panel.monitors.len(),2);
+    let observations=[
+        monitor_prefs::MonitorObservation{runtime_id:2,stable_path:Some("FIXTURE-SECONDARY".into()),primary:false,dpi:144},
+        monitor_prefs::MonitorObservation{runtime_id:1,stable_path:Some("fixture-primary".into()),primary:true,dpi:120},
+    ];
+    let resolved=c.panel.monitor_prefs().resolve(&c.panel,&observations).unwrap();
+    assert_eq!(resolved.panels[0].runtime_id,1);
+    assert_eq!(resolved.panels[0].height_dip,41);
+    assert!(resolved.panels[0].enabled);
+    assert!(!resolved.panels[1].enabled);
+    assert_eq!(resolved.panels[1].edge,Edge::Top);
+    let off=Config::from_toml(&text.replace("enabled=true","enabled=false")).unwrap();
+    assert!(off.panel.monitor_prefs().resolve(&off.panel,&observations).unwrap().panels.iter().all(|p|!p.enabled));
+}
+
+#[test]
+fn phase_a_replacement_cannot_coexist_with_all_scope_or_extra_panels() {
+    for mode in ["auto_hide","hide"] {
+        let all=format!("[panel]\nenabled=true\nscope='all'\n[desktop]\nreplace_taskbar=true\ntaskbar_mode='{mode}'");
+        assert!(Config::from_toml(&all).unwrap_err().to_string().contains("Phase A"));
+        let legacy=format!("[panel]\nenabled=true\n[desktop]\nreplace_taskbar=true\ntaskbar_mode='{mode}'");
+        let c=Config::from_toml(&legacy).unwrap();
+        assert_eq!(c.panel.scope,PanelScope::Primary);
+        assert!(c.desktop.replace_taskbar);
+        for bad in [
+            "[[panel.monitors]]\nselector='primary'\nenabled=false",
+            "[[panel.monitors]]\nselector='primary'\nedge='top'",
+            "[[panel.monitors]]\nselector='device:fixture-secondary'\nenabled=true",
+        ] {
+            let rule=format!("[panel]\nenabled=true\nscope='primary'\n{bad}\n[desktop]\nreplace_taskbar=true\ntaskbar_mode='{mode}'");
+            assert!(Config::from_toml(&rule).is_err(),"unexpected unsafe replacement: {bad}");
+        }
+        let safe=format!("[panel]\nenabled=true\nscope='primary'\n[[panel.monitors]]\nselector='primary'\nheight_px=42\n[desktop]\nreplace_taskbar=true\ntaskbar_mode='{mode}'");
+        assert!(Config::from_toml(&safe).is_ok());
+    }
+}
+
+#[test]
+fn phase_a_rejects_transient_and_duplicate_selectors_and_unknown_fields() {
+    for invalid in [
+        "[panel]\nscope='secondary'",
+        "[[panel.monitors]]\nselector='DISPLAY1'",
+        "[[panel.monitors]]\nselector='device:0x1234'",
+        "[[panel.monitors]]\nselector='device:DISPLAY1'",
+        "[[panel.monitors]]\nselector='device:a*'",
+        "[[panel.monitors]]\nselector='primary'\nheight_px=97",
+        "[[panel.monitors]]\nselector='primary'\nunknown=true",
+        "[[panel.monitors]]\nselector='primary'\n[[panel.monitors]]\nselector='primary'",
+        "[[panel.monitors]]\nselector='device:CCD-A'\n[[panel.monitors]]\nselector='device:ccd-a'",
+    ] {
+        assert!(Config::from_toml(invalid).is_err(), "{invalid}");
+    }
+}

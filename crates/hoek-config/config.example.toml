@@ -18,10 +18,21 @@ muted = "#a09a92"
 enabled = false # Opt-in: native taskbar stays visible. Set true to show Hoek panel.
 edge = "bottom"    # top | bottom (native taskbar replacement requires bottom).
 height_px = 38
+scope = "primary" # primary | all; multi-monitor Phase A keeps native taskbars.
+# Optional exact selectors (choose observed verified CCD device path in future UI/diagnostic).
+# Master enabled=false disables every custom panel, even if a rule requests true.
+# [[panel.monitors]]
+# selector = "primary"
+# height_px = 40
+# [[panel.monitors]]
+# selector = 'device:<verified CCD device path>'
+# enabled = false
+# edge = "bottom"
+# height_px = 36
 
 [desktop]
 workspace_backend = "native" # Native Windows desktops only; no artificial fallback.
-replace_taskbar = false # Explicit opt-in; requires enabled bottom Hoek panel.
+replace_taskbar = false # Explicit opt-in; requires enabled bottom primary-only panel in Phase A.
 taskbar_mode = "auto_hide" # auto_hide | hide (fully hide native bar); ignored unless replace_taskbar=true.
 # Hoek-only mode: enabled=true, edge="bottom", replace_taskbar=true, taskbar_mode="hide".
 # Original taskbar state is restored on orderly session exit; recover if abnormal exit.

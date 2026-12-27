@@ -14,6 +14,12 @@ use winapi::{
 
 // One owned COM reference, obtained from a successful factory call; never Send.
 struct Com<T>(*mut T);
+impl<T> Clone for Com<T> {
+    fn clone(&self)->Self {
+        unsafe {(*(self.0 as *mut IUnknown)).AddRef();}
+        Self(self.0)
+    }
+}
 impl<T> Drop for Com<T> {
     fn drop(&mut self) {
         unsafe {
@@ -72,6 +78,11 @@ pub struct Renderer {
     factory: Com<ID2D1Factory>,
 }
 impl Renderer {
+    /// Each AppBar owns a target/brush, but shares the same STA factory and
+    /// immutable DirectWrite text formats. No per-monitor GPU process.
+    pub fn fork(&self)->Self {
+        Self{target:None,format:self.format.clone(),regular:self.regular.clone(),factory:self.factory.clone()}
+    }
     pub fn new() -> Result<Self, i32> {
         unsafe {
             let factory = create::<ID2D1Factory>(|p| {

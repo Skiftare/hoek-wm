@@ -2,6 +2,8 @@
 
 #[cfg(any(windows, test))]
 mod layout;
+#[cfg(any(windows, test))]
+mod monitor_model;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
