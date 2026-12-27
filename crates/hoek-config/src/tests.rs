@@ -595,3 +595,84 @@ fn phase_a_rejects_transient_and_duplicate_selectors_and_unknown_fields() {
         assert!(Config::from_toml(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn theme_selection_resolves_existing_appearance_consumers_without_filling_missing_overrides() {
+    let c=Config::from_toml("[theme]\npreset='paper'").unwrap();
+    let expected=theme_presets::builtin_theme("paper").unwrap();
+    assert_eq!(c.appearance,expected);
+    assert!(c.theme.explicit.is_empty());
+    assert_eq!(c.theme.preset.as_deref(),Some("paper"));
+    let c=Config::from_toml("[theme]\npreset='paper'\n[appearance]\naccent='#c69b64'\nradius_px=7").unwrap();
+    assert_eq!(c.appearance.background,expected.background);
+    assert_eq!(c.appearance.accent,Rgb::new(198,155,100));
+    assert_eq!(c.appearance.radius_px,7);
+    assert_eq!(c.theme.explicit.accent,Some(Rgb::new(198,155,100)));
+    assert_eq!(c.theme.explicit.background,None);
+    assert_eq!(c.resolved_theme().unwrap().appearance,c.appearance);
+}
+
+#[test]
+fn custom_named_theme_toml_is_flat_validated_and_preserves_old_explicit_leaves() {
+    let c=Config::from_toml(r#"
+[theme]
+preset="desk-warm"
+[theme.presets.desk-warm]
+background="#242120"
+radius_px=3
+[appearance]
+radius_px=0
+foreground="#ababab"
+"#).unwrap();
+    assert_eq!(c.appearance.background,Rgb::new(36,33,32));
+    assert_eq!(c.appearance.radius_px,0);
+    assert_eq!(c.appearance.foreground,Rgb::new(171,171,171));
+    assert_eq!(c.appearance.accent,AppearanceConfig::default().accent);
+    assert_eq!(c.theme.presets["desk-warm"].radius_px,Some(3));
+    for invalid in [
+        "[theme]\npreset='missing'",
+        "[theme]\npreset='PAPER'",
+        "[theme]\nunknown=true",
+        "[theme.presets.graphite]\nradius_px=2",
+        "[theme.presets.bad]\nradius_px=99",
+        "[theme.presets.bad]\naccent='#gggggg'",
+        "[theme.presets.bad]\nunknown=true",
+        "[appearance]\npreset='graphite'",
+        "[appearance]\nunknown=true",
+    ] {
+        assert!(Config::from_toml(invalid).is_err(),"unexpected theme acceptance: {invalid}");
+    }
+}
+
+#[test]
+fn explicitly_selected_theme_does_not_treat_exact_old_colors_as_implicit_defaults() {
+    let old=r##"
+[appearance]
+background="#101419"
+foreground="#e7ecf0"
+accent="#72ded1"
+muted="#95a0ad"
+radius_px=6
+"##;
+    let migrated=Config::from_toml(old).unwrap();
+    assert!(migrated.resolved_theme().unwrap().migrated_legacy_palette);
+    assert_eq!(migrated.appearance.accent,AppearanceConfig::default().accent);
+    assert_eq!(migrated.appearance.radius_px,6);
+    let explicit=Config::from_toml(&format!("[theme]\npreset='paper'\n{old}")).unwrap();
+    assert!(!explicit.resolved_theme().unwrap().migrated_legacy_palette);
+    assert_eq!(explicit.appearance.accent,Rgb::new(114,222,209));
+    assert_eq!(explicit.appearance.radius_px,6);
+}
+
+#[test]
+fn programmatic_theme_refresh_is_pure_and_invalid_selection_does_not_mutate_effective_palette() {
+    let mut c=Config::default();
+    c.theme.preset=Some("contrast".into());
+    c.refresh_appearance().unwrap();
+    assert_eq!(c.appearance,theme_presets::builtin_theme("contrast").unwrap());
+    let before=c.appearance.clone();
+    c.theme.preset=Some("missing".into());
+    assert!(c.refresh_appearance().is_err());
+    assert_eq!(c.appearance,before);
+    assert!(c.validate().is_err());
+}

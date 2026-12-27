@@ -11,6 +11,41 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
+/// Built-in base choices exposed in the simple hub settings dialog. A named
+/// custom theme already selected in TOML can be kept, but the GUI does not
+/// invent/rename custom presets or discard existing explicit appearance values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePresetChoice {
+    #[default]
+    Graphite,
+    AmberNight,
+    Paper,
+    Contrast,
+    KeepCustom,
+}
+
+impl ThemePresetChoice {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "graphite" => Self::Graphite,
+            "amber-night" => Self::AmberNight,
+            "paper" => Self::Paper,
+            "contrast" => Self::Contrast,
+            _ => Self::KeepCustom,
+        }
+    }
+
+    fn builtin_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Graphite => "graphite",
+            Self::AmberNight => "amber-night",
+            Self::Paper => "paper",
+            Self::Contrast => "contrast",
+            Self::KeepCustom => return None,
+        })
+    }
+}
+
 /// Values explicitly editable from the Hoek hub; other settings are untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesktopSettings {
@@ -21,6 +56,7 @@ pub struct DesktopSettings {
     pub taskbar_mode: TaskbarMode,
     pub wallpaper: Wallpaper,
     pub keyboard_profile: KeyboardProfile,
+    pub theme_preset: ThemePresetChoice,
 }
 
 impl From<&Config> for DesktopSettings {
@@ -33,6 +69,8 @@ impl From<&Config> for DesktopSettings {
             taskbar_mode: c.desktop.taskbar_mode,
             wallpaper: c.desktop.wallpaper,
             keyboard_profile: c.hotkeys.profile,
+            theme_preset: ThemePresetChoice::from_name(c.theme.preset.as_deref()
+                .unwrap_or(crate::theme_presets::DEFAULT_THEME)),
         }
     }
 }
@@ -118,6 +156,17 @@ impl SettingsEditor {
         DesktopSettings::from(&self.config)
     }
 
+    /// The actual configured base theme name, including a named custom preset.
+    pub fn theme_name(&self) -> &str {
+        self.config.theme.preset.as_deref().unwrap_or(crate::theme_presets::DEFAULT_THEME)
+    }
+
+    /// The GUI must explain that explicitly stored appearance leaves are kept
+    /// on a base selection, even if every palette field was in an older sample.
+    pub fn has_appearance_overrides(&self) -> bool {
+        !self.config.theme.explicit.is_empty()
+    }
+
     fn ensure_unchanged(&self) -> Result<(), ConfigError> {
         if read_snapshot(&self.path)? != self.original {
             return Err(error("Configuration changed since settings were opened; reopen settings before applying"));
@@ -142,6 +191,19 @@ impl SettingsEditor {
         desired.desktop.taskbar_mode = settings.taskbar_mode;
         desired.desktop.wallpaper = settings.wallpaper;
         desired.hotkeys.profile = settings.keyboard_profile;
+        if previous.theme_preset != settings.theme_preset {
+            let name = settings.theme_preset.builtin_name()
+                .ok_or_else(|| error("A custom base theme must be selected by name in config.toml"))?;
+            // Old exact teal was previously migrated in memory only. Selecting
+            // an explicit new preset would make those still-stored colors
+            // explicit again. Do not silently resurrect them or erase comments
+            // by deleting the old leaves. Require a deliberate manual choice.
+            if self.config.resolved_theme()?.migrated_legacy_palette {
+                return Err(error("The old legacy palette is still explicitly recorded in [appearance]. Remove or edit its four color fields in config.toml before selecting a new preset; no changes saved"));
+            }
+            desired.theme.preset = Some(name.to_owned());
+            desired.refresh_appearance()?;
+        }
         desired.validate()?;
 
         let source = self.original.as_deref().map(|bytes| std::str::from_utf8(bytes))
@@ -191,6 +253,14 @@ impl SettingsEditor {
             }.into())?;
         }
 
+        if previous.theme_preset != settings.theme_preset {
+            let name = settings.theme_preset.builtin_name()
+                .ok_or_else(|| error("A custom base theme must be selected by name in config.toml"))?;
+            // Only update the base selection leaf. Custom presets and all
+            // explicit [appearance] fields/comments remain unchanged.
+            set_value(&mut doc, &["theme"], "preset", name.into())?;
+        }
+
         // Adding a schema marker to a very old exact stock config can
         // suppress implicit navigation/launcher migration. Preserve effective
         // bindings by materializing only the demonstrated migrated values.
@@ -202,7 +272,6 @@ impl SettingsEditor {
         let mut updated: Config = toml::from_str(text.trim_start_matches('\u{feff}'))
             .map_err(|e| error(format!("Cannot inspect edited TOML: {e}")))?;
         updated.hotkeys.migrate_legacy_navigation(&text);
-        updated.appearance.migrate_legacy_palette();
         if updated.hotkeys != desired.hotkeys {
             let mut unrelated = updated.clone();
             unrelated.hotkeys = desired.hotkeys.clone();
@@ -621,5 +690,92 @@ mod scope_apply_tests {
         assert_eq!(editor.settings().panel_scope,PanelScope::All);
         assert!(!editor.settings().replace_taskbar);
         assert_eq!(editor.config.panel.monitors.len(),1);
+    }
+}
+
+#[cfg(test)]
+mod theme_settings_tests {
+    use super::*;
+    use crate::{theme_presets::builtin_theme, Rgb};
+
+    #[test]
+    fn chosen_base_preset_preserves_explicit_appearance_custom_definitions_and_comments() {
+        let d=tempfile::tempdir().unwrap();
+        let p=d.path().join("config.toml");
+        let source="\u{feff}# saved theme\n[theme]\npreset='my-custom' # previous base\n[theme.presets.my-custom]\nbackground='#233344' # custom definition\nradius_px=5\n[appearance]\naccent='#123456' # my explicit accent\n[panel]\nscope='primary'\n";
+        fs::write(&p,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&p)).unwrap();
+        assert_eq!(editor.settings().theme_preset,ThemePresetChoice::KeepCustom);
+        assert_eq!(editor.theme_name(),"my-custom");
+        assert!(editor.has_appearance_overrides());
+        let before=editor.config.theme.clone();
+        let mut settings=editor.settings();
+        settings.theme_preset=ThemePresetChoice::Paper;
+        editor.apply(settings).unwrap();
+        let written=fs::read_to_string(&p).unwrap();
+        for preserved in ["# saved theme","# previous base","[theme.presets.my-custom]",
+            "background='#233344' # custom definition","radius_px=5","accent='#123456' # my explicit accent","scope='primary'"]
+        {
+            assert!(written.contains(preserved),"missing {preserved}: {written}");
+        }
+        assert!(written.starts_with('\u{feff}'));
+        assert_eq!(editor.theme_name(),"paper");
+        assert_eq!(editor.settings().theme_preset,ThemePresetChoice::Paper);
+        assert_eq!(editor.config.theme.presets,before.presets);
+        assert_eq!(editor.config.theme.explicit,before.explicit);
+        assert_eq!(editor.config.appearance.background,builtin_theme("paper").unwrap().background);
+        assert_eq!(editor.config.appearance.accent,Rgb::new(0x12,0x34,0x56));
+    }
+
+    #[test]
+    fn new_preset_writes_only_selection_leaf_and_noop_is_read_only() {
+        let d=tempfile::tempdir().unwrap();
+        let p=d.path().join("config.toml");
+        let source="# empty appearance defaults\n[panel]\nenabled=false\n";
+        fs::write(&p,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&p)).unwrap();
+        assert_eq!(editor.settings().theme_preset,ThemePresetChoice::Graphite);
+        assert!(!editor.has_appearance_overrides());
+        editor.apply(editor.settings()).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(),source);
+        let mut settings=editor.settings();
+        settings.theme_preset=ThemePresetChoice::AmberNight;
+        editor.apply(settings).unwrap();
+        let saved=fs::read_to_string(&p).unwrap();
+        assert!(saved.contains("# empty appearance defaults"));
+        assert!(saved.contains("[theme]"));
+        assert!(!saved.contains("[appearance]"));
+        assert_eq!(editor.config.appearance,builtin_theme("amber-night").unwrap());
+        // KeepCustom is not an implicit way to choose an arbitrary saved name.
+        let mut invalid=editor.settings();
+        invalid.theme_preset=ThemePresetChoice::KeepCustom;
+        assert!(editor.apply(invalid).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(),saved);
+    }
+
+    #[test]
+    fn legacy_exact_palette_migration_is_preserved_and_gui_does_not_resurrect_it() {
+        let d=tempfile::tempdir().unwrap();
+        let p=d.path().join("config.toml");
+        let source="[appearance]\nbackground='#101419' # old stock\nforeground='#e7ecf0'\naccent='#72ded1'\nmuted='#95a0ad'\nradius_px=4\n";
+        fs::write(&p,source).unwrap();
+        let mut editor=SettingsEditor::open(Some(&p)).unwrap();
+        let before=editor.config.resolved_theme().unwrap();
+        assert!(before.migrated_legacy_palette);
+        assert_eq!(editor.config.appearance.accent,builtin_theme("graphite").unwrap().accent);
+        let mut settings=editor.settings();
+        settings.theme_preset=ThemePresetChoice::Paper;
+        assert!(editor.apply(settings).unwrap_err().to_string().contains("legacy palette"));
+        assert_eq!(fs::read_to_string(&p).unwrap(),source);
+        assert_eq!(editor.config.resolved_theme().unwrap(),before);
+        // Unrelated changes do not materialize or erase the legacy palette.
+        let mut unrelated=editor.settings();
+        unrelated.panel_enabled=true;
+        editor.apply(unrelated).unwrap();
+        let saved=fs::read_to_string(&p).unwrap();
+        assert!(saved.contains("background='#101419' # old stock"));
+        assert!(saved.contains("accent='#72ded1'"));
+        assert!(!saved.contains("[theme]"));
+        assert!(editor.config.resolved_theme().unwrap().migrated_legacy_palette);
     }
 }

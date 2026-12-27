@@ -1,4 +1,7 @@
 use crate::search::{distinguish_duplicates, filter, Entry};
+use crate::grid_model::{MenuDirectory, MenuRoot};
+#[path = "grid_ui.rs"]
+mod grid_ui;
 use hoek_config::Rgb;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -70,14 +73,20 @@ fn ordinary_ancestors(path: &Path) -> bool {
         std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & REPARSE == 0))
 }
 
-fn scan() -> Result<Vec<Entry>, String> {
+struct Catalog {
+    roots: Vec<MenuDirectory>,
+    entries: Vec<Entry>,
+}
+fn scan() -> Result<Catalog, String> {
     let _apt = Apartment::enter()?;
     let mut entries = Vec::new();
+    let mut roots = Vec::new();
     let mut budget = 32_768usize;
     let mut read_roots = 0usize;
-    for id in [FOLDERID_Programs, FOLDERID_CommonPrograms] {
+    for (scope,id) in [(MenuRoot::User,FOLDERID_Programs),(MenuRoot::Common,FOLDERID_CommonPrograms)] {
         let Some(root) = (unsafe { folder(&id) }) else { continue };
         if !local_path(&root) || !ordinary_ancestors(&root) { continue; }
+        roots.push(MenuDirectory{root:scope,directory:root.clone()});
         let mut stack = vec![(root.clone(), 0)];
         while let Some((dir, depth)) = stack.pop() {
             if budget == 0 { break; }
@@ -103,7 +112,7 @@ fn scan() -> Result<Vec<Entry>, String> {
     }
     if read_roots == 0 { return Err("No accessible local Start Menu folders.".into()); }
     distinguish_duplicates(&mut entries);
-    Ok(entries)
+    Ok(Catalog { roots, entries })
 }
 
 fn color(v: Rgb) -> u32 { v.r as u32 | (v.g as u32) << 8 | (v.b as u32) << 16 }
@@ -232,6 +241,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 }
             }
             if id == CLOSE && event == BN_CLICKED as u16 { PostMessageW(hwnd,WM_CLOSE,0,0); }
+            if id == grid_ui::PIN_ID && event == BN_CLICKED as u16 && l as HWND==GetDlgItem(hwnd,grid_ui::PIN_ID) {
+                let token=GetWindowLongPtrW(l as HWND,GWLP_USERDATA);
+                if token>0 {PostMessageW(hwnd,grid_ui::PIN,token as WPARAM,l);}
+            }
             return 0;
         }
         WM_MEASUREITEM if w as i32 == LIST => {
@@ -245,6 +258,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
             InvalidateRect(hwnd,null(),1);
+            PostMessageW(hwnd,grid_ui::RESTYLE,0,0);
             for id in [LABEL,EDIT,LIST,FOOTER,CLOSE] {
                 let child = GetDlgItem(hwnd,id);
                 if !child.is_null() { InvalidateRect(child,null(),1); }
@@ -267,7 +281,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             let mut r: RECT = std::mem::zeroed(); GetClientRect(hwnd,&mut r);
             FillRect(w as HDC,&r,if high_contrast() { GetSysColorBrush(COLOR_WINDOW) } else { (*theme).brush }); return 1;
         }
-        WM_SIZE => { layout(hwnd); return 0; }
+        WM_SIZE => { layout(hwnd); PostMessageW(hwnd,grid_ui::RESIZE,0,0); return 0; }
         WM_DPICHANGED => {
             PostMessageW(hwnd,DPI,0,0);
             let r = &*(l as *const RECT);
@@ -328,6 +342,30 @@ unsafe fn update_results(list: HWND, footer: HWND, entries: &[Entry], query: &st
     };
     SetWindowTextW(footer,wide(status).as_ptr());
     displayed
+}
+
+unsafe fn launch_entry(h: HWND, footer: HWND, entry: &Entry) {
+    // Shared grid/list launch boundary. Do not follow a moved/replaced
+    // directory tree, accept commands or arguments, or launch on mere focus.
+    if !local_path(&entry.path) || !ordinary_ancestors(&entry.path)
+        || !entry.path.is_file() || !entry.path.extension().is_some_and(|s|s.eq_ignore_ascii_case("lnk")) {
+        SetWindowTextW(footer,wide("Shortcut has changed. Reopen Hoek to rescan.").as_ptr());
+        return;
+    }
+    let target=wide(&entry.path);
+    let rc=ShellExecuteW(h,wide("open").as_ptr(),target.as_ptr(),null(),null(),SW_SHOWNORMAL) as isize;
+    if rc>32 {DestroyWindow(h);} else {
+        SetWindowTextW(footer,wide(format!("Could not open {} (shell code {rc}).",entry.label)).as_ptr());
+    }
+}
+
+unsafe fn fallback_grid(grid:&mut Option<grid_ui::GridView>,h:HWND,list:HWND,edit:HWND) {
+    // Dropping the grid destroys only our own native child controls. Never
+    // continue the triggering launch action after a grid render failure.
+    drop(grid.take());
+    layout(h);
+    ShowWindow(list,SW_SHOW);
+    SetFocus(edit);
 }
 
 fn config_arg() -> Result<Option<PathBuf>,String> {
@@ -443,8 +481,8 @@ pub fn run() -> Result<(),String> {
         let mut _font; // Dropped after HWND and its child controls.
         let _window = Window(h);
         let dpi = GetDpiForWindow(h).max(96);
-        let width = dip(560, dpi).min(r.right-r.left);
-        let height = dip(448, dpi).min(r.bottom-r.top);
+        let width = dip(744, dpi).min(r.right-r.left);
+        let height = dip(560, dpi).min(r.bottom-r.top);
         if SetWindowPos(h, null_mut(), r.left + (r.right-r.left-width)/2,
             r.top+(r.bottom-r.top-height)/2, width, height,
             SWP_NOZORDER | SWP_NOACTIVATE) == 0 {
@@ -463,6 +501,8 @@ pub fn run() -> Result<(),String> {
         SendMessageW(edit,0x00c5,256,0); // EM_SETLIMITTEXT; guaranteed NUL-terminated buffer on read.
         SendMessageW(edit,0x1501,0,wide("Search applications").as_ptr() as isize); // EM_SETCUEBANNER
         layout(h);
+        let mut grid = grid_ui::GridView::create(h,list,footer,edit,&theme,cfg.launcher.max_results).ok();
+        if grid.is_none() {fallback_grid(&mut grid,h,list,edit);}
         ShowWindow(h,SW_SHOW);
         // Windows grants foreground rights to the launching process (e.g. the
         // global hotkey handler). Panel grants them via AllowSetForegroundWindow
@@ -475,6 +515,7 @@ pub fn run() -> Result<(),String> {
             let result = scan();
             if tx.send(result).is_ok() { PostMessageW(token as HWND,READY,0,0); }
         }).map_err(|e|format!("Cannot start indexer: {e}"))?;
+        let mut roots = Vec::new();
         let mut entries = Vec::new();
         let mut shown = Vec::new();
         let mut index_ready = false;
@@ -486,11 +527,72 @@ pub fn run() -> Result<(),String> {
             if result == 0 { return Ok(()); }
             let key = if msg.message == WM_KEYDOWN { msg.wParam as u16 } else { 0 };
             if msg.hwnd == h && msg.message == DPI {
-                _font = scale_font(h,&controls);
+                let new_font=scale_font(h,&controls);
                 layout(h);
+                if let Some(view)=grid.as_mut() {view.set_font();}
+                _font=new_font;
+                if grid.as_mut().is_some_and(|view|view.resize().is_err()) {
+                    fallback_grid(&mut grid,h,list,edit);
+                    if index_ready {shown=update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);}
+                }
                 continue;
             }
             if key == VK_ESCAPE { DestroyWindow(h); continue; }
+
+            if msg.hwnd == h && (msg.message == READY || msg.message == UPDATED) {
+                let ready=msg.message==READY;
+                if ready {
+                    match rx.try_recv() {
+                        Ok(Ok(new)) => { entries=new.entries; roots=new.roots; index_ready=true; }
+                        Ok(Err(err)) => { fallback_grid(&mut grid,h,list,edit); SetWindowTextW(footer,wide(err).as_ptr()); continue; }
+                        Err(_) => continue,
+                    }
+                }
+                if index_ready {
+                    let query=text(edit);
+                    if ready || displayed_query!=query {
+                        displayed_query=query;
+                        if let Some(view)=grid.as_mut() {
+                            let result=if ready {view.load(&roots,entries.clone(),&displayed_query)}
+                                else {view.query(&displayed_query)};
+                            if result.is_err() {fallback_grid(&mut grid,h,list,edit);}
+                        }
+                        if grid.is_none() {shown=update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);}
+                    }
+                }
+                continue;
+            }
+
+            if grid.is_some() {
+                // EN_CHANGE posts a notification. Before explicit actions,
+                // reconcile the current query rather than acting on a stale
+                // rendering. Swallow the old action if it arrived before the
+                // new results were actually presented.
+                let pending=grid.as_ref().is_some_and(|view|view.handles_stale_action(&msg,key));
+                if pending && index_ready {
+                    let query=text(edit);
+                    if displayed_query!=query {
+                        displayed_query=query;
+                        if grid.as_mut().is_some_and(|view|view.query(&displayed_query).is_err()) {
+                            fallback_grid(&mut grid,h,list,edit);
+                            shown=update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);
+                        }
+                        continue;
+                    }
+                }
+                let action=grid.as_mut().unwrap().event(&msg,key,close);
+                match action {
+                    Ok(grid_ui::Action::Handled)=>{},
+                    Ok(grid_ui::Action::Open(entry))=>{launch_entry(h,footer,&entry);},
+                    Ok(grid_ui::Action::Close)=>{DestroyWindow(h);},
+                    Ok(grid_ui::Action::Pass)=>{TranslateMessage(&msg);DispatchMessageW(&msg);},
+                    Err(_)=>{
+                        fallback_grid(&mut grid,h,list,edit);
+                        if index_ready {shown=update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);}
+                    }
+                }
+                continue;
+            }
             if msg.hwnd == edit && (key == VK_UP || key == VK_DOWN) {
                 let query=text(edit);
                 if index_ready && displayed_query!=query {
@@ -522,37 +624,7 @@ pub fn run() -> Result<(),String> {
                 let sel = if msg.message == OPEN { msg.wParam as isize } else { SendMessageW(list,LB_GETCURSEL,0,0) };
                 if let Some(&i) = shown.get(sel as usize) {
                     if msg.message == OPEN && msg.lParam != i as isize { continue; }
-                    let entry: &Entry = &entries[i];
-                    // Reject paths that vanished or acquired a junction after
-                    // indexing. Do not follow a moved/replaced directory tree.
-                    if !local_path(&entry.path) || !ordinary_ancestors(&entry.path)
-                        || !entry.path.is_file() || !entry.path.extension().is_some_and(|s|s.eq_ignore_ascii_case("lnk")) {
-                        SetWindowTextW(footer,wide("Shortcut has changed. Reopen Hoek to rescan.").as_ptr());
-                        continue;
-                    }
-                    let target = wide(&entry.path);
-                    // No command, user argument, shell interpolation or automatic launch.
-                    let rc = ShellExecuteW(h,wide("open").as_ptr(),target.as_ptr(),null(),null(),SW_SHOWNORMAL) as isize;
-                    if rc > 32 { DestroyWindow(h); } else {
-                        SetWindowTextW(footer,wide(format!("Could not open {} (shell code {rc}).",entry.label)).as_ptr());
-                    }
-                }
-                continue;
-            }
-            if msg.hwnd == h && (msg.message == READY || msg.message == UPDATED) {
-                if msg.message == READY {
-                    match rx.try_recv() {
-                        Ok(Ok(new)) => { entries = new; index_ready = true; }
-                        Ok(Err(err)) => { SetWindowTextW(footer,wide(err).as_ptr()); continue; }
-                        Err(_) => continue,
-                    }
-                }
-                if index_ready {
-                    let query=text(edit);
-                    if msg.message==READY || displayed_query!=query {
-                        displayed_query=query;
-                        shown=update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);
-                    }
+                    launch_entry(h,footer,&entries[i]);
                 }
                 continue;
             }

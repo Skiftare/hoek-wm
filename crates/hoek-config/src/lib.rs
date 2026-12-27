@@ -7,17 +7,62 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub layout: LayoutConfig,
+    /// Effective palette/corners for existing panel, hub, launcher and daemon
+    /// consumers. Raw explicit leaves are retained separately in theme.explicit.
     pub appearance: AppearanceConfig,
+    pub theme: ThemeSpec,
     pub panel: PanelConfig,
     pub launcher: LauncherConfig,
     pub terminal: TerminalConfig,
     pub desktop: DesktopConfig,
     pub hotkeys: HotkeyConfig,
     pub rules: Vec<WindowRule>,
+}
+
+/// The on-disk [theme] table contains only selection and custom presets.
+/// Explicit appearance leaves retain their historical [appearance] location.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTheme {
+    preset: Option<String>,
+    presets: BTreeMap<String, ThemePatch>,
+}
+
+/// Deserialize optional appearance leaves BEFORE defaults are filled in.
+/// Deserializing directly into AppearanceConfig would erase the distinction
+/// between a missing leaf and a legitimate explicitly chosen graphite color.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    layout: LayoutConfig,
+    appearance: ThemePatch,
+    theme: RawTheme,
+    panel: PanelConfig,
+    launcher: LauncherConfig,
+    terminal: TerminalConfig,
+    desktop: DesktopConfig,
+    hotkeys: HotkeyConfig,
+    rules: Vec<WindowRule>,
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = RawConfig::deserialize(d)?;
+        let theme = ThemeSpec {
+            preset: raw.theme.preset,
+            presets: raw.theme.presets,
+            explicit: raw.appearance,
+        };
+        let appearance = theme.resolve().map_err(D::Error::custom)?.appearance;
+        Ok(Self {
+            layout: raw.layout, appearance, theme, panel: raw.panel,
+            launcher: raw.launcher, terminal: raw.terminal, desktop: raw.desktop,
+            hotkeys: raw.hotkeys, rules: raw.rules,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -86,24 +131,6 @@ impl Default for AppearanceConfig {
     }
 }
 
-impl AppearanceConfig {
-    // Migrate only the complete legacy built-in palette in memory. Partial or
-    // custom color tuples and the user's radius remain unchanged; never rewrite
-    // TOML or persist an appearance change on the user's behalf.
-    fn migrate_legacy_palette(&mut self) {
-        if self.background == Rgb::new(16, 20, 25)
-            && self.foreground == Rgb::new(231, 236, 240)
-            && self.accent == Rgb::new(114, 222, 209)
-            && self.muted == Rgb::new(149, 160, 173)
-        {
-            let new = Self::default();
-            self.background = new.background;
-            self.foreground = new.foreground;
-            self.accent = new.accent;
-            self.muted = new.muted;
-        }
-    }
-}
 
 /// A bundled original desktop background or an explicit no-change selection.
 /// Untrusted external filenames are not accepted as wallpaper selectors.
@@ -408,8 +435,18 @@ impl Config {
             .map_err(|e| ConfigError(e.to_string()))?;
         cfg.hotkeys.migrate_legacy_navigation(input);
         cfg.validate()?;
-        cfg.appearance.migrate_legacy_palette();
         Ok(cfg)
+    }
+
+    /// Resolve the selected theme without touching disk. Call refresh after a
+    /// programmatic change to raw theme selection or explicit leaves.
+    pub fn resolved_theme(&self) -> Result<ResolvedTheme, ConfigError> {
+        self.theme.resolve().map_err(|e| ConfigError(e.to_string()))
+    }
+
+    pub fn refresh_appearance(&mut self) -> Result<(), ConfigError> {
+        self.appearance = self.resolved_theme()?.appearance;
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -421,6 +458,7 @@ impl Config {
             (10..=100).contains(&self.layout.default_width_percent),
             "layout.default_width_percent: expected 10..100",
         )?;
+        self.theme.validate().map_err(|e| ConfigError(e.to_string()))?;
         ensure(
             self.appearance.radius_px <= 32,
             "appearance.radius_px: expected 0..32",
@@ -848,5 +886,8 @@ mod tests;
 pub mod monitor_prefs;
 pub use monitor_prefs::{MonitorPrefs, MonitorRule, PanelScope};
 
+pub mod theme_presets;
+pub use theme_presets::{ResolvedTheme, ThemePatch, ThemeSpec};
+
 mod settings_editor;
-pub use settings_editor::{DesktopSettings, SettingsEditor};
+pub use settings_editor::{DesktopSettings, SettingsEditor, ThemePresetChoice};

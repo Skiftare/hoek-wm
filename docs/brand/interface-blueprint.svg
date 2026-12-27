@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="620" viewBox="0 0 1180 620" role="img" aria-labelledby="title desc">
+  <title id="title">Hoek interface blueprint — not a screenshot</title>
+  <desc id="desc">Conceptual angular Windows desktop with a horizontal strip of tiled windows, a vertically stacked column and an optional Hoek bottom panel. The diagram is illustrative, not a capture of running software.</desc>
+  <rect width="1180" height="620" fill="#1B1B1D"/>
+  <g font-family="system-ui, 'Segoe UI', sans-serif">
+    <text x="40" y="46" font-size="24" font-weight="650" fill="#ECE8E1">HOEK / WINDOW LAYOUT</text>
+    <text x="1140" y="45" text-anchor="end" font-size="14" font-weight="600" letter-spacing="2" fill="#C69B64">INTERFACE BLUEPRINT · NOT A SCREENSHOT</text>
+    <text x="40" y="76" font-size="15" fill="#A09A92">Horizontal navigation • vertical stacking • optional panel</text>
+    <path d="M893 76H1138M893 76L905 69V83ZM1138 76L1126 69V83Z" stroke="#C69B64" stroke-width="2" fill="none"/>
+    <rect x="40" y="104" width="1100" height="446" fill="#151517" stroke="#454344"/>
+    <!-- Editor: selected column. Amber is focus cue, not a system-window API promise. -->
+    <rect x="56" y="120" width="400" height="380" fill="#252529" stroke="#C69B64" stroke-width="2"/>
+    <rect x="57" y="121" width="398" height="38" fill="#2D2C2E"/>
+    <rect x="70" y="134" width="10" height="10" fill="#C69B64"/>
+    <text x="91" y="145" font-size="14" fill="#ECE8E1">Editor · example.rs</text>
+    <text x="442" y="145" font-size="12" text-anchor="end" fill="#C69B64">FOCUS</text>
+    <g font-family="'Cascadia Mono', Consolas, monospace" font-size="14">
+      <text x="74" y="183" fill="#A09A92">01</text>
+      <text x="110" y="183" fill="#ECE8E1">fn</text><text x="138" y="183" fill="#C69B64">main()</text><text x="198" y="183" fill="#ECE8E1"> {</text>
+      <text x="74" y="210" fill="#A09A92">02</text>
+      <text x="130" y="210" fill="#ECE8E1">let columns = </text><text x="247" y="210" fill="#C69B64">3;</text>
+      <text x="74" y="237" fill="#A09A92">03</text><text x="130" y="237" fill="#ECE8E1">layout(columns);</text>
+      <text x="74" y="264" fill="#A09A92">04</text><text x="110" y="264" fill="#ECE8E1">}</text>
+    </g>
+    <path d="M110 304H326M130 326H376M130 348H298M110 370H343M110 392H282" stroke="#454344" stroke-width="5"/>
+    <text x="72" y="476" font-size="12" fill="#A09A92">COLUMN 01</text>
+    <!-- Independent windows vertically arranged in a shared column. -->
+    <g>
+      <rect x="468" y="120" width="302" height="184" fill="#252529" stroke="#454344"/>
+      <rect x="469" y="121" width="300" height="36" fill="#2D2C2E"/>
+      <text x="483" y="145" font-size="14" fill="#ECE8E1">Terminal</text>
+      <path d="M485 181L493 188L485 195M500 196H515" fill="none" stroke="#C69B64" stroke-width="2"/>
+      <path d="M528 189H662M485 215H730M485 238H687M485 261H634" stroke="#A09A92" stroke-opacity=".5" stroke-width="5"/>
+      <rect x="468" y="316" width="302" height="184" fill="#252529" stroke="#454344"/>
+      <rect x="469" y="317" width="300" height="36" fill="#2D2C2E"/>
+      <text x="483" y="341" font-size="14" fill="#ECE8E1">Notes</text>
+      <text x="484" y="377" font-size="15" font-weight="600" fill="#ECE8E1">Next steps</text>
+      <g fill="#C69B64"><rect x="485" y="400" width="7" height="7"/><rect x="485" y="424" width="7" height="7"/><rect x="485" y="448" width="7" height="7"/></g>
+      <path d="M506 403H719M506 427H667M506 451H711" stroke="#A09A92" stroke-opacity=".5" stroke-width="4"/>
+      <text x="484" y="476" font-size="12" fill="#A09A92">COLUMN 02 · STACK</text>
+    </g>
+    <!-- Documents column. -->
+    <rect x="782" y="120" width="342" height="380" fill="#252529" stroke="#454344"/>
+    <rect x="783" y="121" width="340" height="38" fill="#2D2C2E"/>
+    <text x="798" y="145" font-size="14" fill="#ECE8E1">Documentation</text>
+    <text x="801" y="197" font-size="22" font-weight="650" fill="#ECE8E1">Scrolling layout</text>
+    <path d="M801 215H1094M801 232H1023M801 249H1074" stroke="#A09A92" stroke-opacity=".5" stroke-width="5"/>
+    <g fill="none" stroke="#A09A92"><rect x="801" y="274" width="75" height="122"/><rect x="886" y="274" width="75" height="56"/><rect x="886" y="340" width="75" height="56"/><rect x="971" y="274" width="75" height="122"/></g>
+    <path d="M801 274H876V396H801Z" stroke="#C69B64" fill="none" stroke-width="2"/>
+    <path d="M1056 320H1094M1094 320L1086 314V326Z" fill="#C69B64" stroke="#C69B64" stroke-width="2"/>
+    <path d="M801 422H1095M801 444H1045" stroke="#A09A92" stroke-opacity=".4" stroke-width="5"/>
+    <text x="801" y="476" font-size="12" fill="#A09A92">COLUMN 03</text>
+    <!-- Optional panel visual, simplified and explicitly conceptual. -->
+    <rect x="40" y="510" width="1100" height="40" fill="#1B1B1D" stroke="#454344"/>
+    <g transform="translate(52 518) scale(.25)">
+      <path fill="#C69B64" d="M20 16H34V42H56V55H34V80H20Z"/>
+      <path fill="#ECE8E1" d="M62 16H76V80H62V55H58V42H62Z"/>
+    </g>
+    <g font-size="13" fill="#ECE8E1">
+      <text x="86" y="536" font-weight="700">HOEK</text>
+      <rect x="149" y="518" width="56" height="24" fill="#252529" stroke="#454344"/>
+      <text x="177" y="535" text-anchor="middle">Apps</text>
+      <rect x="220" y="518" width="25" height="24" fill="#252529" stroke="#454344"/>
+      <text x="232.5" y="535" text-anchor="middle">1</text>
+      <rect x="251" y="518" width="25" height="24" fill="#C69B64"/>
+      <text x="263.5" y="535" text-anchor="middle" fill="#1B1B1D" font-weight="700">2</text>
+      <rect x="282" y="518" width="25" height="24" fill="#252529" stroke="#454344"/>
+      <text x="294.5" y="535" text-anchor="middle">3</text>
+      <text x="590" y="535" text-anchor="middle" fill="#ECE8E1">Editor · example.rs</text>
+      <text x="833" y="535" fill="#A09A92">BAT 72%</text>
+      <text x="914" y="535">18:40</text>
+      <text x="963" y="535" fill="#A09A92">12-27</text>
+      <path d="M1011 518V542" stroke="#454344"/>
+      <text x="1026" y="535" fill="#C69B64">Deactivate</text>
+    </g>
+    <text x="40" y="592" font-size="13" fill="#A09A92">Illustrative single-monitor arrangement with optional panel. Window chrome, parking and actual taskbar state depend on Windows.</text>
+    <text x="1140" y="592" text-anchor="end" font-size="13" fill="#C69B64">0.2.x CONCEPT</text>
+  </g>
+</svg>

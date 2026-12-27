@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="title desc">
+  <title id="title">Hoek</title><desc id="desc">Original angular H mark, composed of opposing graphite, amber and ivory rectangles.</desc>
+  <path fill="#1B1B1D" d="M0 0H96V96H0Z"/>
+  <g shape-rendering="geometricPrecision">
+  <path fill="#C69B64" d="M20 16H34V42H56V55H34V80H20Z"/>
+  <path fill="#ECE8E1" d="M62 16H76V80H62V55H58V42H62Z"/>
+</g>
+</svg>

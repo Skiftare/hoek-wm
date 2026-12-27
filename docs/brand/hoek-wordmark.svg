@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="352" height="112" viewBox="0 0 352 112" role="img" aria-labelledby="title desc">
+  <title id="title">Hoek</title>
+  <desc id="desc">The original Hoek angular mark and a custom geometric wordmark on graphite.</desc>
+  <path fill="#1B1B1D" d="M0 0H352V112H0Z"/>
+  <g transform="translate(6 8)"><g shape-rendering="geometricPrecision">
+  <path fill="#C69B64" d="M20 16H34V42H56V55H34V80H20Z"/>
+  <path fill="#ECE8E1" d="M62 16H76V80H62V55H58V42H62Z"/>
+</g></g>
+  <!-- Hand-drawn letterforms: no external logo, typeface or font assets. -->
+  <g fill="none" stroke="#ECE8E1" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter">
+    <path d="M122 33V79M122 56H154M154 33V79"/>
+    <path d="M176 33H208V79H176Z"/>
+    <path d="M260 33H230V79H260M230 56H254"/>
+    <path d="M282 33V79M312 33L282 56L312 79"/>
+  </g>
+  <path d="M122 95H312" stroke="#454344" stroke-width="1"/>
+  <path d="M122 95H160" stroke="#C69B64" stroke-width="2"/>
+</svg>

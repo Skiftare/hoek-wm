@@ -2,6 +2,8 @@
 
 #[cfg(any(test, windows))]
 mod search;
+#[cfg(any(test, windows))]
+mod grid_model;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]

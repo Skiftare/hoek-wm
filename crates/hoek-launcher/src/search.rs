@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Keep the executable identity separate from (untrusted, display-only) labels.
+#[derive(Clone)]
 pub struct Entry {
     pub label: String,
     pub path: PathBuf,

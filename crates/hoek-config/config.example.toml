@@ -7,12 +7,23 @@ gap_px = 8
 default_width_percent = 48 # Two columns fit side by side on laptop displays.
 prevent_minimize = true # Only applies to tiled managed windows; internal parking is still allowed.
 
+[theme]
+preset = "graphite" # graphite | amber-night | paper | contrast | a named custom preset
+# Built-in themes have square corners. Select a base, then optionally override leaves below.
+# [theme.presets.desk-warm]
+# background = "#242120"
+# foreground = "#f0e9df"
+# accent = "#c69b64"
+# muted = "#a09a92"
+# radius_px = 3
+
 [appearance]
-radius_px = 0       # Native app window corners are subject to Windows/DWM support.
-background = "#1b1b1d"
-foreground = "#ece8e1"
-accent = "#c69b64"
-muted = "#a09a92"
+# Explicit values here always override the selected base; omit to inherit it.
+# radius_px = 0       # Native app window corners are subject to Windows/DWM support.
+# background = "#1b1b1d"
+# foreground = "#ece8e1"
+# accent = "#c69b64"
+# muted = "#a09a92"
 
 [panel]
 enabled = false # Opt-in: native taskbar stays visible. Set true to show Hoek panel.
