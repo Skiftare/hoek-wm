@@ -2,6 +2,8 @@
 //! elevation, resident update process, or network activity until a user clicks.
 #[path = "settings_ui.rs"]
 mod settings_ui;
+#[path = "hotkeys_ui.rs"]
+mod hotkeys_ui;
 use std::{
     env, ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -35,6 +37,7 @@ const ID_INSTALL:i32=210;
 const ID_GUIDE:i32=211;
 const ID_HINT:i32=212;
 const ID_SETTINGS:i32=213;
+const ID_HOTKEYS:i32=214;
 const NO_CONSOLE:u32=0x08000000; // CREATE_NO_WINDOW
 
 fn wide(s:impl AsRef<OsStr>)->Vec<u16>{
@@ -417,7 +420,7 @@ unsafe fn layout(h:HWND){
     };
     move_row(&[ID_STATUS],y,dip(80,dpi));y+=dip(84,dpi);
     move_row(&[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER],y,button);y+=button+gap;
-    move_row(&[ID_SETTINGS,ID_CONFIG,ID_DOCS,ID_REFRESH],y,button);y+=button+gap;
+    move_row(&[ID_SETTINGS,ID_HOTKEYS,ID_CONFIG,ID_DOCS,ID_REFRESH],y,button);y+=button+gap;
     let update_h=dip(48,dpi);
     move_row(&[ID_UPDATE_STATUS],y,update_h);y+=update_h;
     move_row(&[ID_CHECK,ID_INSTALL],y,button);y+=button+gap;
@@ -434,7 +437,7 @@ unsafe fn font(h:HWND)->Font{
         CreateFontIndirectW(&metrics.lfMessageFont)
     }else{null_mut()};
     let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
-    for id in ID_STATUS..=ID_SETTINGS{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    for id in ID_STATUS..=ID_HOTKEYS{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
     Font(f)
 }
 unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -489,6 +492,7 @@ unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState)
     enable(h,ID_RECOVER,free && status==Status::Inactive);
     enable(h,ID_REFRESH,!update.busy);
     enable(h,ID_SETTINGS,!update.busy && !pending);
+    enable(h,ID_HOTKEYS,!update.busy && !pending);
     enable(h,ID_CHECK,free && update.trusted);
     enable(h,ID_INSTALL,free && update.trusted && update.available && status==Status::Inactive);
     set_text(h,ID_UPDATE_STATUS,&update.description);
@@ -538,7 +542,7 @@ pub fn run()->Result<(),String>{
         if !high_contrast(){DwmSetWindowAttribute(h,20,(&square as *const i32).cast(),4);}
         control(h,ID_STATUS,"STATIC","Hoek",0)?;
         for (id,label) in [(ID_ACTIVATE,"Activate"),(ID_DEACTIVATE,"Deactivate"),(ID_RECOVER,"Recover"),
-            (ID_SETTINGS,"Settings…"),(ID_CONFIG,"Open config"),(ID_DOCS,"Read guide"),(ID_REFRESH,"Refresh")]{
+            (ID_SETTINGS,"Settings…"),(ID_HOTKEYS,"Hotkeys…"),(ID_CONFIG,"Open config"),(ID_DOCS,"Read guide"),(ID_REFRESH,"Refresh")]{
             control(h,id,"BUTTON",label,WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         }
         control(h,ID_UPDATE_STATUS,"STATIC","Updates disabled",0)?;
@@ -555,7 +559,7 @@ pub fn run()->Result<(),String>{
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);
         SetFocus(GetDlgItem(h,if valid && session_status(&exe)==Status::Inactive{ID_ACTIVATE}else{ID_CONFIG}));
         if SetTimer(h,1,700,None)==0{return Err("Cannot monitor Hoek session status".into());}
-        let tabs=[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER,ID_SETTINGS,ID_CONFIG,ID_DOCS,ID_REFRESH,ID_CHECK,ID_INSTALL,ID_GUIDE];
+        let tabs=[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER,ID_SETTINGS,ID_HOTKEYS,ID_CONFIG,ID_DOCS,ID_REFRESH,ID_CHECK,ID_INSTALL,ID_GUIDE];
         let mut last_active=matches!(session_status(&exe),Status::Active{..});
         let mut msg:MSG=std::mem::zeroed();
         loop{
@@ -631,6 +635,17 @@ pub fn run()->Result<(),String>{
                                 let (ok,text)=read_guide(explicit.as_deref(),&exe);valid=ok;
                                 SetWindowTextW(hotkeys,wide(text).as_ptr());
                                 set_text(h,ID_HINT,"Settings saved. Deactivate and activate to use the new desktop settings.");
+                            }
+                            Ok(false)=>{},
+                            Err(e)=>set_text(h,ID_HINT,&e),
+                        }
+                    }
+                    ID_HOTKEYS if pending.is_none() && !update.busy=>{
+                        match hotkeys_ui::run(h,&theme,explicit.as_deref(),&exe){
+                            Ok(true)=>{
+                                let (ok,text)=read_guide(explicit.as_deref(),&exe);valid=ok;
+                                SetWindowTextW(hotkeys,wide(text).as_ptr());
+                                set_text(h,ID_HINT,"Hotkeys saved for the next activation. The active session's bindings have not changed.");
                             }
                             Ok(false)=>{},
                             Err(e)=>set_text(h,ID_HINT,&e),

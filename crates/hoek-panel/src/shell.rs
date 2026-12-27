@@ -1,7 +1,7 @@
 // HWND callbacks can be re-entered by User32/Shell32. They only translate a
 // native notification into a posted action. The message loop exclusively owns
 // Panel; no mutable Rust reference is installed in window userdata.
-use crate::{layout, render::Renderer};
+use crate::{layout, quick_actions::{self, MenuAction, MenuEntry, WindowsPage}, render::Renderer};
 #[path="monitor_native.rs"]
 mod monitor_native;
 #[path="multi_host.rs"]
@@ -78,6 +78,54 @@ pub fn report(s: &str) {
 fn last() -> String {
     io::Error::last_os_error().to_string()
 }
+/// Render the one shared fixed native menu; return no partial menu on error.
+unsafe fn make_context_menu(allow_exit: bool, multi: bool) -> Result<winapi::shared::windef::HMENU, String> {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return Err(format!("Could not open Hoek menu: {}", last()));
+    }
+    for entry in quick_actions::entries(allow_exit) {
+        let added = match entry {
+            MenuEntry::Item(action) => AppendMenuW(menu, MF_STRING, action.command() as usize,
+                wide(action.label(multi)).as_ptr()),
+            MenuEntry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, null()),
+        };
+        if added == 0 {
+            let error = last();
+            DestroyMenu(menu);
+            return Err(format!("Could not populate Hoek menu: {error}"));
+        }
+    }
+    Ok(menu)
+}
+
+/// Only accepts a typed, fixed Settings page selected in our native popup.
+/// ShellExecuteExW uses the documented Windows-owned ms-settings protocol;
+/// no shell process, cli arguments, arbitrary URI, registry or policy edit.
+/// Existing panel hosts already initialize COM on this STA thread.
+unsafe fn open_windows_settings(owner: HWND, page: WindowsPage) -> Result<(), String> {
+    if IsWindow(owner) == 0 || hwnd_pid(owner) != std::process::id() {
+        return Err("The Hoek panel no longer owns the menu window.".into());
+    }
+    let uri = wide(page.uri());
+    let verb = wide("open");
+    let mut launch: SHELLEXECUTEINFOW = zeroed();
+    launch.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    launch.fMask = SEE_MASK_FLAG_NO_UI;
+    launch.hwnd = owner;
+    launch.lpVerb = verb.as_ptr();
+    launch.lpFile = uri.as_ptr();
+    launch.nShow = SW_SHOWNORMAL;
+    // No lpParameters, lpDirectory, runas, process handle or fallback command.
+    if ShellExecuteExW(&mut launch) == 0 {
+        let error = last();
+        return Err(format!("Windows could not open {} settings: {error}. Open Settings manually.", page.name()));
+    }
+    // Success means the shell accepted the request, not that a particular
+    // Settings page is visible or a policy/device feature is available.
+    Ok(())
+}
+
 unsafe fn bar(hwnd: HWND) -> APPBARDATA {
     let mut b: APPBARDATA = zeroed();
     b.cbSize = size_of::<APPBARDATA>() as u32;
@@ -750,20 +798,17 @@ impl Panel {
         )
     }
     unsafe fn context_menu(&self) {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
+        // Avoid leaving a replacement session without its custom panel.
+        let allow_exit = self.controller.is_none() || !self.cfg.desktop.replace_taskbar;
+        let menu = match make_context_menu(allow_exit, false) {
+            Ok(menu) => menu,
+            Err(error) => { report(&error); return; }
+        };
+        let mut p: POINT = zeroed();
+        if GetCursorPos(&mut p) == 0 {
+            DestroyMenu(menu);
             return;
         }
-        AppendMenuW(menu, MF_STRING, 1, wide("Open apps").as_ptr());
-        AppendMenuW(menu,MF_STRING,4,wide("Open Hoek settings").as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, 3, wide("Deactivate Hoek").as_ptr());
-        // Avoid leaving a replacement session without its custom panel.
-        if self.controller.is_none() || !self.cfg.desktop.replace_taskbar {
-            AppendMenuW(menu,MF_STRING,2,wide("Exit panel only").as_ptr());
-        }
-        let mut p: POINT = zeroed();
-        GetCursorPos(&mut p);
         // Temporarily activate only in response to deliberate right-click. This
         // is the Win32 popup-menu dismissal contract, not normal panel behavior.
         let previous = GetForegroundWindow();
@@ -786,27 +831,27 @@ impl Panel {
         if GetForegroundWindow() == self.hwnd && previous != self.hwnd && IsWindow(previous) != 0 {
             SetForegroundWindow(previous);
         }
-        if IsWindow(self.hwnd) == 0 {
+        if IsWindow(self.hwnd) == 0
+            || self.controller.as_ref().is_some_and(|p| WaitForSingleObject(p.process, 0) == WAIT_OBJECT_0) {
             return;
         }
-        match selected {
-            1 => {
-                if let Err(e) = launch(self.path.as_deref()) {
-                    report(&e);
-                }
+        match quick_actions::resolve(selected, allow_exit) {
+            Some(MenuAction::Apps) => {
+                if let Err(e) = launch(self.path.as_deref()) { report(&e); }
             }
-            2 => {
+            Some(MenuAction::ExitPanelOnly) => {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             }
-            3 => {
-                if let Err(e) = deactivate() {
-                    report(&e);
-                }
+            Some(MenuAction::Deactivate) => {
+                if let Err(e) = deactivate() { report(&e); }
             }
-            4 => {
-                if let Err(e)=launch_palette(self.path.as_deref(),true) {report(&e);}
+            Some(MenuAction::HoekSettings) => {
+                if let Err(e) = launch_palette(self.path.as_deref(), true) { report(&e); }
             }
-            _ => {}
+            Some(MenuAction::WindowsSettings(page)) => {
+                if let Err(e) = open_windows_settings(self.hwnd, page) { report(&e); }
+            }
+            None => {}
         }
     }
 }

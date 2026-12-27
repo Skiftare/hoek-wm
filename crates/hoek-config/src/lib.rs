@@ -914,4 +914,7 @@ pub mod theme_presets;
 pub use theme_presets::{ResolvedTheme, ThemePatch, ThemeSpec};
 
 mod settings_editor;
-pub use settings_editor::{DesktopSettings, SettingsEditor, ThemePresetChoice};
+pub use settings_editor::{
+    DesktopSettings, SettingsEditor, ThemePresetChoice,
+    HotkeyEdit, HotkeyEditor, HotkeyPreview, HotkeyRow,
+};

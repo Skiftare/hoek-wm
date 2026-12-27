@@ -565,25 +565,26 @@ impl HostState {
             let Some(wait)=menu_wait(peer,hwnd) else {report("Cannot monitor Hoek controller during menu.");return;};
             Some(wait)
         }else{None};
-        let menu=CreatePopupMenu();if menu.is_null(){return;}
-        AppendMenuW(menu,MF_STRING,1,wide("Open apps").as_ptr());
-        AppendMenuW(menu,MF_STRING,4,wide("Open Hoek settings").as_ptr());
-        AppendMenuW(menu,MF_SEPARATOR,0,null());
-        AppendMenuW(menu,MF_STRING,3,wide("Deactivate Hoek").as_ptr());
-        AppendMenuW(menu,MF_STRING,2,wide("Exit Hoek panels only").as_ptr());
-        let mut point:POINT=zeroed();GetCursorPos(&mut point);
+        // Phase A keeps native taskbars; exiting just these bars is safe.
+        let menu=match make_context_menu(true,true){
+            Ok(menu)=>menu,
+            Err(error)=>{report(&error);return;},
+        };
+        let mut point:POINT=zeroed();
+        if GetCursorPos(&mut point)==0{DestroyMenu(menu);return;}
         let previous=GetForegroundWindow();SetForegroundWindow(hwnd);
         if GetForegroundWindow()!=hwnd{DestroyMenu(menu);return;}
         let action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,point.x,point.y,0,hwnd,null());
         DestroyMenu(menu);PostMessageW(hwnd,WM_NULL,0,0);
         if GetForegroundWindow()==hwnd&&previous!=hwnd&&IsWindow(previous)!=0{SetForegroundWindow(previous);}
         if !owned_bar(hwnd)||self.controller.as_ref().is_some_and(|p|WaitForSingleObject(p.process,0)==WAIT_OBJECT_0){return;}
-        match action {
-            1=>if let Err(e)=launch(self.path.as_deref()){report(&e);},
-            2=>{PostMessageW(self.hwnd,WM_CLOSE,0,0);}
-            3=>if let Err(e)=deactivate(){report(&e);},
-            4=>if let Err(e)=launch_palette(self.path.as_deref(),true){report(&e);},
-            _=>{}
+        match quick_actions::resolve(action,true) {
+            Some(MenuAction::Apps)=>if let Err(e)=launch(self.path.as_deref()){report(&e);},
+            Some(MenuAction::ExitPanelOnly)=>{PostMessageW(self.hwnd,WM_CLOSE,0,0);}
+            Some(MenuAction::Deactivate)=>if let Err(e)=deactivate(){report(&e);},
+            Some(MenuAction::HoekSettings)=>if let Err(e)=launch_palette(self.path.as_deref(),true){report(&e);},
+            Some(MenuAction::WindowsSettings(page))=>if let Err(e)=open_windows_settings(hwnd,page){report(&e);},
+            None=>{}
         }
     }
     unsafe fn event(&mut self,msg:&MSG)->Result<bool,String> {

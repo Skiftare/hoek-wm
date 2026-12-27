@@ -72,12 +72,15 @@ remain release gates; geometry and search unit tests do not prove live UI behavi
 - Storage rejects remote/removable paths, reparse ancestors/files and
   hardlinked/nonregular files. An explicit changed Apply locks the fixed
   per-user sidecar across cooperating processes/sessions, checks the exact
-  original bytes, writes and syncs a unique same-directory stage, performs
+  original bytes, writes and syncs a unique same-directory stage. The final
+  directory remains guarded against rename/delete, with child-write sharing
+  only once the lock/stage occupy it. It then performs
   ReplaceFileW (preserving ACLs, never ignoring merge errors) or no-clobber
   MoveFileExW creation, and verifies readback. A no-op Apply creates nothing.
   Windows does not provide an atomic compare-and-swap against a noncooperating
-  external editor's rename; the implementation checks identity and bytes
-  immediately before replacement and reports ambiguous errors without retry.
+  external editor's write/rename; the implementation checks identity and bytes
+  immediately before releasing only file probes for replacement, keeps the
+  writer lock/directory guards, and reports ambiguous errors without retry.
   If storage is unavailable or saved state cannot be verified, the UI clearly
   retains only a session preference and never rewrites corrupted data.
   Crashed/ambiguous stages are not automatically deleted or treated as pins.

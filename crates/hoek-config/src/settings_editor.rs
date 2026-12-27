@@ -848,3 +848,11 @@ mod launcher_text_scale_settings_tests {
         assert_eq!(Config::from_toml(&saved).unwrap().launcher.text_scale_percent,200);
     }
 }
+
+// Future 0.2.3 one-action hotkey editor shares the snapshot/TOML helpers.
+// Materialized logical overrides are explicit: Reset the affected action(s)
+// to inherit profile defaults before switching to an incompatible profile.
+// Never silently translate a user's bindings when changing profiles.
+#[path = "hotkey_editor.rs"]
+mod hotkey_editor;
+pub use hotkey_editor::{HotkeyEdit, HotkeyEditor, HotkeyPreview, HotkeyRow};
