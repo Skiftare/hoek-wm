@@ -1,0 +1,191 @@
+//! Native modal desktop settings. All mutations go through the shared
+//! SettingsEditor transaction only after an explicit Apply button press.
+use super::*;
+use hoek_config::{DesktopSettings, Edge, SettingsEditor, Wallpaper};
+
+const SETTINGS_CLASS:&str="HoekDesktopSettingsWindow";
+const S_ACTION:u32=WM_APP+62;
+const S_TITLE:i32=301;
+const S_PANEL:i32=302;
+const S_EDGE_LABEL:i32=303;
+const S_EDGE:i32=304;
+const S_REPLACE:i32=305;
+const S_WALL_LABEL:i32=306;
+const S_WALL:i32=307;
+const S_INFO:i32=308;
+const S_APPLY:i32=309;
+const S_CANCEL:i32=310;
+
+unsafe fn fields(h:HWND)->Result<DesktopSettings,String>{
+    let edge=match SendMessageW(GetDlgItem(h,S_EDGE),CB_GETCURSEL,0,0){
+        0=>Edge::Bottom,1=>Edge::Top,_=>return Err("Select panel position.".into()),
+    };
+    let wallpaper=match SendMessageW(GetDlgItem(h,S_WALL),CB_GETCURSEL,0,0){
+        0=>Wallpaper::Keep,1=>Wallpaper::Graphite,2=>Wallpaper::Amber,3=>Wallpaper::Monolith,
+        _=>return Err("Select a wallpaper.".into()),
+    };
+    let panel_enabled=SendMessageW(GetDlgItem(h,S_PANEL),BM_GETCHECK,0,0)==1;
+    let replace_taskbar=SendMessageW(GetDlgItem(h,S_REPLACE),BM_GETCHECK,0,0)==1;
+    if replace_taskbar && (!panel_enabled || edge!=Edge::Bottom){
+        return Err("Taskbar replacement requires an enabled bottom panel. Uncheck replacement or select Bottom and enable panel.".into());
+    }
+    Ok(DesktopSettings{panel_enabled,panel_edge:edge,replace_taskbar,wallpaper})
+}
+unsafe fn add_combo(h:HWND,id:i32,items:&[&str],selected:usize)->Result<(),String>{
+    let combo=GetDlgItem(h,id);
+    for(i,item)in items.iter().enumerate(){
+        if SendMessageW(combo,CB_ADDSTRING,0,wide(*item).as_ptr() as isize)!=i as isize{
+            return Err("Could not display settings choices".into());
+        }
+    }
+    SendMessageW(combo,CB_SETCURSEL,selected,0);
+    Ok(())
+}
+unsafe fn layout(h:HWND){
+    let dpi=GetDpiForWindow(h).max(96);
+    let mut r:RECT=std::mem::zeroed();GetClientRect(h,&mut r);
+    let g=dip(16,dpi);let w=(r.right-2*g).max(1);
+    let line=dip(28,dpi);
+    let pos=|id:i32,x:i32,y:i32,width:i32,height:i32|{let c=GetDlgItem(h,id);if !c.is_null(){MoveWindow(c,x,y,width.max(1),height.max(1),1);}};
+    let mut y=g;
+    pos(S_TITLE,g,y,w,dip(48,dpi));y+=dip(50,dpi);
+    pos(S_PANEL,g,y,w,line);y+=line+g/2;
+    pos(S_EDGE_LABEL,g,y,w,line);y+=line;
+    pos(S_EDGE,g,y,w,dip(132,dpi));y+=line+g/2;
+    pos(S_REPLACE,g,y,w,line);y+=line+g/2;
+    pos(S_WALL_LABEL,g,y,w,line);y+=line;
+    pos(S_WALL,g,y,w,dip(168,dpi));y+=line+g;
+    let btn=dip(34,dpi);
+    let by=(r.bottom-g-btn).max(y+1);
+    pos(S_INFO,g,y,w,(by-y-g).max(1));
+    let half=(w-g)/2;
+    pos(S_APPLY,g,by,half,btn);pos(S_CANCEL,g+half+g,by,half,btn);
+}
+unsafe fn scale_font(h:HWND)->Font{
+    let mut metrics:NONCLIENTMETRICSW=std::mem::zeroed();
+    metrics.cbSize=std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+    let f=if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS,metrics.cbSize,
+        (&mut metrics as *mut NONCLIENTMETRICSW).cast(),0,GetDpiForWindow(h).max(96))!=0{
+        CreateFontIndirectW(&metrics.lfMessageFont)
+    }else{null_mut()};
+    let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
+    for id in S_TITLE..=S_CANCEL{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    Font(f)
+}
+unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
+    let theme=GetWindowLongPtrW(h,GWLP_USERDATA) as *const Theme;
+    match msg{
+        WM_NCCREATE=>{SetWindowLongPtrW(h,GWLP_USERDATA,(*(l as *const CREATESTRUCTW)).lpCreateParams as isize);}
+        WM_NCDESTROY=>{SetWindowLongPtrW(h,GWLP_USERDATA,0);}
+        WM_COMMAND=>{
+            let id=(w&0xffff) as i32;
+            if (w>>16) as u16==BN_CLICKED as u16 && matches!(id,S_APPLY|S_CANCEL){PostMessageW(h,S_ACTION,id as usize,0);}
+            return 0;
+        }
+        WM_CTLCOLORSTATIC|WM_CTLCOLORBTN|WM_CTLCOLOREDIT|WM_CTLCOLORLISTBOX if !theme.is_null()=>{
+            let c=&*theme;let id=GetDlgCtrlID(l as HWND);let dc=w as HDC;
+            if high_contrast(){
+                SetTextColor(dc,GetSysColor(COLOR_WINDOWTEXT));SetBkColor(dc,GetSysColor(COLOR_WINDOW));
+                return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+            }
+            SetTextColor(dc,if id==S_TITLE{c.accent}else if id==S_INFO{c.muted}else{c.fg});
+            SetBkColor(dc,c.bg);return c.brush as LRESULT;
+        }
+        WM_ERASEBKGND if !theme.is_null()=>{
+            let mut r:RECT=std::mem::zeroed();GetClientRect(h,&mut r);
+            FillRect(w as HDC,&r,if high_contrast(){GetSysColorBrush(COLOR_WINDOW)}else{(*theme).brush});
+            return 1;
+        }
+        WM_SIZE=>{layout(h);return 0;}
+        WM_DPICHANGED=>{
+            let r=&*(l as *const RECT);
+            SetWindowPos(h,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+            PostMessageW(h,S_ACTION,0,0);return 0;
+        }
+        WM_CLOSE=>{DestroyWindow(h);return 0;}
+        _=>{}
+    }
+    DefWindowProcW(h,msg,w,l)
+}
+struct Owner(HWND);
+impl Drop for Owner{
+    fn drop(&mut self){unsafe{
+        if IsWindow(self.0)!=0{EnableWindow(self.0,1);SetForegroundWindow(self.0);SetFocus(GetDlgItem(self.0,ID_SETTINGS));}
+    }}
+}
+
+pub(super) fn run(owner:HWND,theme:&Theme,explicit:Option<&Path>)->Result<bool,String>{
+    let mut editor=SettingsEditor::open(explicit).map_err(|e|e.to_string())?;
+    let settings=editor.settings();
+    unsafe{
+        let class=wide(SETTINGS_CLASS);let hinst=GetModuleHandleW(null());
+        let wc=WNDCLASSW{lpfnWndProc:Some(wnd),hInstance:hinst,lpszClassName:class.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),..std::mem::zeroed()};
+        if RegisterClassW(&wc)==0 && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS{return Err("Cannot register settings window".into());}
+        let monitor=MonitorFromWindow(owner,MONITOR_DEFAULTTOPRIMARY);
+        let mut mi:MONITORINFO=std::mem::zeroed();mi.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor,&mut mi)==0{return Err("No monitor work area".into());}
+        let r=mi.rcWork;
+        let h=CreateWindowExW(WS_EX_CONTROLPARENT,class.as_ptr(),wide("Hoek desktop settings").as_ptr(),
+            WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_CLIPCHILDREN,r.left+16,r.top+16,32,32,owner,null_mut(),hinst,(theme as *const Theme).cast());
+        if h.is_null(){return Err("Cannot create desktop settings".into());}
+        let mut current_font;
+        let _owned=Window(h);
+        let dpi=GetDpiForWindow(h).max(96);
+        let width=dip(550,dpi).min(r.right-r.left);let height=dip(490,dpi).min(r.bottom-r.top);
+        SetWindowPos(h,null_mut(),r.left+(r.right-r.left-width)/2,r.top+(r.bottom-r.top-height)/2,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+        let square=1i32;DwmSetWindowAttribute(h,33,(&square as *const i32).cast(),4);
+        if !high_contrast(){DwmSetWindowAttribute(h,20,(&square as *const i32).cast(),4);}
+        control(h,S_TITLE,"STATIC",&format!("Desktop settings\r\n{}",editor.path().display()),0)?;
+        let panel=control(h,S_PANEL,"BUTTON","Enable Hoek panel",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
+        control(h,S_EDGE_LABEL,"STATIC","Panel position",0)?;
+        control(h,S_EDGE,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
+        let replace=control(h,S_REPLACE,"BUTTON","Temporarily auto-hide native Windows taskbar",WS_TABSTOP|BS_AUTOCHECKBOX as u32)?;
+        control(h,S_WALL_LABEL,"STATIC","Bundled wallpaper (original restored on deactivation)",0)?;
+        control(h,S_WALL,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32)?;
+        control(h,S_INFO,"STATIC","Changes are saved only with Apply. Deactivate and activate to use the new settings. Windows taskbar remains available on hover.",0)?;
+        control(h,S_APPLY,"BUTTON","Apply",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
+        control(h,S_CANCEL,"BUTTON","Cancel",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
+        SendMessageW(panel,BM_SETCHECK,settings.panel_enabled as usize,0);
+        SendMessageW(replace,BM_SETCHECK,settings.replace_taskbar as usize,0);
+        add_combo(h,S_EDGE,&["Bottom","Top"],if settings.panel_edge==Edge::Bottom{0}else{1})?;
+        let wallpaper=match settings.wallpaper{Wallpaper::Keep=>0,Wallpaper::Graphite=>1,Wallpaper::Amber=>2,Wallpaper::Monolith=>3};
+        add_combo(h,S_WALL,&["Keep current wallpaper","Graphite","Amber","Monolith"],wallpaper)?;
+        current_font=scale_font(h);layout(h);
+        EnableWindow(owner,0);let _reenable=Owner(owner);
+        ShowWindow(h,SW_SHOW);SetForegroundWindow(h);SetFocus(panel);
+        let order=[S_PANEL,S_EDGE,S_REPLACE,S_WALL,S_APPLY,S_CANCEL];
+        let mut msg:MSG=std::mem::zeroed();
+        while IsWindow(h)!=0{
+            let next=GetMessageW(&mut msg,null_mut(),0,0);
+            if next<0{return Err("Settings message loop failed".into());}
+            if next==0{PostQuitMessage(msg.wParam as i32);return Ok(false);}
+            let key=if msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
+            let focus=GetFocus();let id=GetDlgCtrlID(focus);
+            let dropped=matches!(id,S_EDGE|S_WALL)&&SendMessageW(focus,CB_GETDROPPEDSTATE,0,0)!=0;
+            if key==VK_ESCAPE&&!dropped{return Ok(false);}
+            if key==VK_TAB&&!dropped{
+                let idx=order.iter().position(|&i|i==id).unwrap_or(0);
+                let backwards=GetKeyState(VK_SHIFT as i32)<0;
+                SetFocus(GetDlgItem(h,order[if backwards{(idx+order.len()-1)%order.len()}else{(idx+1)%order.len()}]));
+                continue;
+            }
+            if key==VK_RETURN&&matches!(id,S_APPLY|S_CANCEL){PostMessageW(h,S_ACTION,id as usize,0);continue;}
+            if msg.hwnd==h&&msg.message==S_ACTION{
+                match msg.wParam as i32{
+                    0=>{current_font=scale_font(h);layout(h);}
+                    S_CANCEL=>return Ok(false),
+                    S_APPLY=>{
+                        match fields(h).and_then(|value|editor.apply(value).map_err(|e|e.to_string())){
+                            Ok(())=>return Ok(true),
+                            Err(e)=>set_text(h,S_INFO,&format!("{e}\r\nNo changes saved. Reopen settings if the file changed elsewhere.")),
+                        }
+                    }
+                    _=>{}
+                }
+                continue;
+            }
+            TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        Ok(false)
+    }
+}

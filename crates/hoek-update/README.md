@@ -6,6 +6,18 @@ A separate, user-invoked process, not a resident service. Running
 `hoek-update.exe install --yes` explicitly requests unattended download and
 launch; the installer itself presents its normal prompts.
 
+The launcher can call `hoek-update.exe trust-status` to check only local
+configuration: stdout is exactly one token and a newline, with exit code
+0 (`configured`), 2 (`not-configured`), or 3 (`invalid-config`).
+It reads no credentials, makes no update request, downloads nothing, and
+never starts setup. A configured status means the local feed and nonweak
+Ed25519 public key parse correctly; it does **not** mean any remote release
+has been checked or verified. The optional `--config PATH` specifies the
+update trust configuration, not the window manager's settings. Windows
+requires an ordinary file on a fixed local drive, not a UNC, mapped-drive,
+device or reparse path. Invalid status or any unexpected exit code must
+leave update availability unknown.
+
 There is no trust-on-first-use. Until an independently trusted release signing
 key is installed, updates fail closed. Put the following in
 `%LOCALAPPDATA%\Hoek\update.conf` (ASCII or UTF-8, no BOM):

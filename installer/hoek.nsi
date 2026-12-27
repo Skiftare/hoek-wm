@@ -20,9 +20,12 @@ ShowInstDetails show
 ShowUninstDetails show
 Var WasWM
 Var WasPanel
+Var PriorLocation
+Var PriorVersion
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\hoek-session.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Start Hoek"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\hoek-launcher.exe"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "--hub"
+!define MUI_FINISHPAGE_RUN_TEXT "Open Hoek"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\HoekWM"
 InstallDirRegKey HKCU "${UNKEY}" "InstallLocation"
@@ -43,10 +46,16 @@ InstallDirRegKey HKCU "${UNKEY}" "InstallLocation"
   ${If} $0 != 0
     System::Call 'user32::GetWindowThreadProcessId(p r0,*i .r1)'
     System::Call 'kernel32::OpenProcess(i 0x101000,i 0,i r1)p.r2'
+    ${If} $2 == 0
+      Goto ${FAIL}
+    ${EndIf}
     ${If} $2 != 0
       System::Call 'kernel32::QueryFullProcessImageNameW(p r2,i 0,w .r3,*i ${NSIS_MAX_STRLEN})i.r4'
-      ${If} $4 != 0
-      ${AndIf} $3 == "$INSTDIR\${EXE}"
+      ${If} $4 == 0
+        System::Call 'kernel32::CloseHandle(p r2)'
+        Goto ${FAIL}
+      ${EndIf}
+      ${If} $3 == "$INSTDIR\${EXE}"
         ${If} "${FLAG}" == "wm"
           StrCpy $WasWM 1
         ${ElseIf} "${FLAG}" == "session"
@@ -60,6 +69,13 @@ InstallDirRegKey HKCU "${UNKEY}" "InstallLocation"
           System::Call 'kernel32::CloseHandle(p r2)'
           Goto ${FAIL}
         ${EndIf}
+        ; Restoration failures exit nonzero. Do not remove needed recovery assets.
+        System::Call 'kernel32::GetExitCodeProcess(p r2,*i .r5)i.r4'
+        ${If} $4 == 0
+        ${OrIf} $5 != 0
+          System::Call 'kernel32::CloseHandle(p r2)'
+          Goto ${FAIL}
+        ${EndIf}
       ${EndIf}
       System::Call 'kernel32::CloseHandle(p r2)'
     ${EndIf}
@@ -68,16 +84,86 @@ InstallDirRegKey HKCU "${UNKEY}" "InstallLocation"
 
 !macro STOP_ALL FAIL
  !insertmacro STOP_OWN "HoekLauncherWindow" "hoek-launcher.exe" "launcher" ${FAIL}
+ !insertmacro STOP_OWN "HoekControlHubWindow" "hoek-launcher.exe" "launcher" ${FAIL}
  !insertmacro STOP_OWN "HoekPanelWindow" "hoek-panel.exe" "panel" ${FAIL}
  !insertmacro STOP_OWN "HoekControllerWindow" "hoek-session.exe" "session" ${FAIL}
  !insertmacro STOP_OWN "HoekControllerWindow" "hoek-wm.exe" "wm" ${FAIL}
+!macroend
+
+; Never execute arbitrary files in an unknown directory or replace the registered
+; installation at another path. Fresh install must not contain prior Hoek EXEs.
+!macro CHECK_PRIOR FAIL
+  ReadRegStr $PriorLocation HKCU "${UNKEY}" "InstallLocation"
+  ReadRegStr $PriorVersion HKCU "${UNKEY}" "DisplayVersion"
+  ${If} $PriorLocation == ""
+    ${If} $PriorVersion != ""
+    ${OrIf} ${FileExists} "$INSTDIR\hoek-session.exe"
+    ${OrIf} ${FileExists} "$INSTDIR\hoek-wm.exe"
+    ${OrIf} ${FileExists} "$INSTDIR\hoek-launcher.exe"
+    ${OrIf} ${FileExists} "$INSTDIR\hoek-panel.exe"
+    ${OrIf} ${FileExists} "$INSTDIR\hoek-update.exe"
+    ${OrIf} ${FileExists} "$INSTDIR\Uninstall.exe"
+      Goto ${FAIL}
+    ${EndIf}
+  ${Else}
+    ${If} $PriorVersion == ""
+    ${OrIf} $PriorLocation != "$INSTDIR"
+      Goto ${FAIL}
+    ${EndIf}
+    ${IfNot} ${FileExists} "$INSTDIR\hoek-session.exe"
+      Goto ${FAIL}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; STOP_ALL first verifies the controlled processes exited without recovery errors.
+; On journal-capable releases, even when no controller was running (e.g. crash),
+; explicitly recover the prior local installation before any bundled assets are touched.
+!macro RECOVER_PRIOR FAIL
+  ${If} $PriorLocation != ""
+    ${If} $PriorVersion == "0.1.0"
+      ; Legacy 0.1.0 supports only --quit, which fails when already inactive.
+      ; Its own WM_CLOSE + successful exit is its supported shutdown path.
+      ; It has no persistent journal/recovery CLI.
+      DetailPrint "Legacy 0.1.0: verified controller exit; no recovery CLI."
+    ${Else}
+      ${If} $PriorVersion == "0.1.1"
+      ${OrIf} $PriorVersion == "0.1.2"
+        ClearErrors
+        ExecWait '"$INSTDIR\hoek-session.exe" --deactivate' $0
+        ${If} ${Errors}
+        ${OrIf} $0 != 0
+          Goto ${FAIL}
+        ${EndIf}
+      ${Else}
+        ${VersionCompare} "$PriorVersion" "0.1.3" $1
+        ${If} $1 == 2
+          Goto ${FAIL}
+        ${EndIf}
+        ClearErrors
+        ExecWait '"$INSTDIR\hoek-session.exe" --deactivate' $0
+        ${If} ${Errors}
+        ${OrIf} $0 != 0
+          Goto ${FAIL}
+        ${EndIf}
+        ClearErrors
+        ExecWait '"$INSTDIR\hoek-session.exe" --recover' $0
+        ${If} ${Errors}
+        ${OrIf} $0 != 0
+          Goto ${FAIL}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 Section "Hoek (required)" Main
  SectionIn RO
  StrCpy $WasWM 0
  StrCpy $WasPanel 0
+ !insertmacro CHECK_PRIOR StopFailed
  !insertmacro STOP_ALL StopFailed
+ !insertmacro RECOVER_PRIOR StopFailed
  SetOutPath "$INSTDIR"
  File "hoek-wm.exe"
  File "hoek-session.exe"
@@ -115,10 +201,12 @@ Section "Hoek (required)" Main
  WriteRegDWORD HKCU "${UNKEY}" "NoModify" 1
  WriteRegDWORD HKCU "${UNKEY}" "NoRepair" 1
  CreateDirectory "$SMPROGRAMS\Hoek"
- CreateShortcut "$SMPROGRAMS\Hoek\Start Hoek.lnk" "$INSTDIR\hoek-session.exe"
- CreateShortcut "$SMPROGRAMS\Hoek\Deactivate Hoek.lnk" "$INSTDIR\hoek-session.exe" "--deactivate"
- CreateShortcut "$SMPROGRAMS\Hoek\Update Hoek.lnk" "$INSTDIR\hoek-update.exe"
- CreateShortcut "$SMPROGRAMS\Hoek\Uninstall Hoek.lnk" "$INSTDIR\Uninstall.exe"
+ ; Migrate only known legacy shortcuts within Hoek's own Start menu folder.
+ Delete "$SMPROGRAMS\Hoek\Start Hoek.lnk"
+ Delete "$SMPROGRAMS\Hoek\Deactivate Hoek.lnk"
+ Delete "$SMPROGRAMS\Hoek\Update Hoek.lnk"
+ Delete "$SMPROGRAMS\Hoek\Uninstall Hoek.lnk"
+ CreateShortcut "$SMPROGRAMS\Hoek\Hoek.lnk" "$INSTDIR\hoek-launcher.exe" "--hub"
  ${If} $WasWM == 2
    Exec '"$INSTDIR\hoek-session.exe"'
  ${Else}
@@ -131,7 +219,8 @@ Section "Hoek (required)" Main
  ${EndIf}
  Goto Done
  StopFailed:
-  MessageBox MB_OK|MB_ICONSTOP "Hoek did not stop. Close it normally and retry setup." /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "Hoek could not verify safe shutdown/recovery or the registered installation location. No package files were replaced. Close Hoek normally; in the existing install directory run hoek-session.exe --deactivate (legacy 0.1.0: --quit) and, if supported, --recover. Resolve any errors before retrying setup." /SD IDOK
+  SetErrorLevel 1
   Abort
  Done:
 SectionEnd
@@ -169,12 +258,15 @@ FunctionEnd
 Section "Uninstall"
  SetShellVarContext current
  SetRegView 64
+ !insertmacro CHECK_PRIOR UnStopFailed
  !insertmacro STOP_ALL UnStopFailed
+ !insertmacro RECOVER_PRIOR UnStopFailed
  Delete "$SMSTARTUP\Hoek.lnk"
  Delete "$SMPROGRAMS\Hoek\Start Hoek.lnk"
  Delete "$SMPROGRAMS\Hoek\Deactivate Hoek.lnk"
  Delete "$SMPROGRAMS\Hoek\Update Hoek.lnk"
  Delete "$SMPROGRAMS\Hoek\Uninstall Hoek.lnk"
+ Delete "$SMPROGRAMS\Hoek\Hoek.lnk"
  RMDir "$SMPROGRAMS\Hoek"
  DeleteRegKey HKCU "${UNKEY}"
  Delete "$INSTDIR\hoek-wm.exe"
@@ -197,7 +289,8 @@ Section "Uninstall"
  RMDir "$INSTDIR"
  Goto UnDone
  UnStopFailed:
-  MessageBox MB_OK|MB_ICONSTOP "Hoek did not stop. Close it normally and retry uninstall." /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "Hoek could not verify safe shutdown/recovery or the registered installation location. Recovery files were not removed. Close Hoek normally; in the existing install directory run hoek-session.exe --deactivate (legacy 0.1.0: --quit) and, if supported, --recover. Resolve any errors before retrying uninstall." /SD IDOK
+  SetErrorLevel 1
   Abort
  UnDone:
 SectionEnd

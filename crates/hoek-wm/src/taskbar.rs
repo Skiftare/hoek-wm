@@ -169,6 +169,15 @@ mod native {
     /// Safe crash recovery. Called by Deactivate or the supervisor after the
     /// active session exits. The exclusively held journal prevents another
     /// process from recovering a session that is still active.
+    /// Read-only presence check; recovery itself validates the record and lock.
+    pub fn has_pending()->Result<bool,String>{
+        let Some(path)=path() else{return Ok(false)};
+        match fs::symlink_metadata(path){
+            Ok(_)=>Ok(true),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),
+            Err(e)=>Err(format!("Cannot inspect taskbar recovery: {e}")),
+        }
+    }
     pub fn recover_pending()->Result<(),String>{
         let Some(path)=path() else{return Ok(())};
         let Some(journal)=Journal::load(path)? else{return Ok(())};
@@ -204,7 +213,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{recover_pending,SessionTaskbar};
+pub use native::{has_pending,recover_pending,SessionTaskbar};
 
 #[cfg(test)]
 mod tests{

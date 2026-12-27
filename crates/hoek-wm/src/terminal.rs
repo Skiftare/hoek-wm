@@ -170,9 +170,6 @@ mod native {
         }
         true
     }
-    pub fn registration_failed(message: &str) {
-        notify(format!("Could not register the terminal shortcut: {message}. Choose another terminal binding in Hoek config and restart. You can run hoek-wm.exe --check-hotkeys to test global registrations."),false);
-    }
     #[derive(Default)]
     pub struct TerminalLauncher {
         offered: bool,
@@ -238,7 +235,7 @@ mod native {
     }
 }
 #[cfg(windows)]
-pub use native::{registration_failed, TerminalLauncher};
+pub use native::TerminalLauncher;
 #[cfg(test)]
 mod tests {
     use super::*;

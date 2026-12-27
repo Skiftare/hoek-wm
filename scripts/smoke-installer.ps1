@@ -4,7 +4,9 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP) { throw 'CI dispos
 $dir = Join-Path $env:RUNNER_TEMP ('hoek-smoke-' + [guid]::NewGuid().ToString('N'))
 $profileDir = Join-Path $env:LOCALAPPDATA 'Hoek'
 $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HoekWM'
-if ((Test-Path $reg) -or (Test-Path $profileDir)) { throw 'Existing state: refusing installer smoke test' }
+$programs = [Environment]::GetFolderPath('Programs')
+$menu = Join-Path $programs 'Hoek'
+if ((Test-Path $reg) -or (Test-Path $profileDir) -or (Test-Path $menu)) { throw 'Existing state: refusing installer smoke test' }
 $cfg = Join-Path $profileDir 'config.toml'
 New-Item -ItemType Directory $profileDir | Out-Null
 Set-Content -LiteralPath $cfg -Value 'test_marker = "keep"' -NoNewline
@@ -20,15 +22,48 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $dir "wallpapers/$wallpaper"))) { throw "Missing bundled wallpaper: $wallpaper" }
     }
     if ((Get-ItemProperty $reg).InstallLocation -ne $dir) { throw 'Wrong per-user registration' }
+    # A missing registered recovery executable must block setup AND uninstall,
+    # leaving existing registry/files/config intact. Only temporarily rename our
+    # own freshly-installed fixture, never a user's files.
+    $session = Join-Path $dir 'hoek-session.exe'
+    $held = Join-Path $dir 'hoek-session.qa-held'
+    $asset = Join-Path $dir 'wallpapers/graphite.jpg'
+    $assetHash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash
+    Move-Item -LiteralPath $session -Destination $held
+    try {
+        $blocked = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+        if ($blocked.ExitCode -eq 0 -or (Test-Path -LiteralPath $session) -or
+            -not (Test-Path -LiteralPath $held) -or (Get-ItemProperty $reg).InstallLocation -ne $dir) {
+            throw 'Unsafe upgrade: replacement proceeded without the existing recovery tool'
+        }
+        $blockedUninstall = Start-Process -FilePath (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+        if ($blockedUninstall.ExitCode -eq 0 -or -not (Test-Path $reg) -or
+            -not (Test-Path -LiteralPath $held) -or -not (Test-Path -LiteralPath $asset) -or
+            (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ne $assetHash -or
+            (Get-Content -LiteralPath $cfg -Raw) -ne 'test_marker = "keep"') {
+            throw 'Unsafe uninstall: recovery assets or user state were removed'
+        }
+    } finally {
+        if ((Test-Path -LiteralPath $held) -and -not (Test-Path -LiteralPath $session)) {
+            Move-Item -LiteralPath $held -Destination $session
+        }
+    }
+    # Simulate known older Start menu links on this disposable CI profile.
+    $ws = New-Object -ComObject WScript.Shell
+    foreach ($old in 'Start Hoek','Deactivate Hoek','Update Hoek','Uninstall Hoek') {
+        $legacy = $ws.CreateShortcut((Join-Path $menu "$old.lnk"))
+        $legacy.TargetPath = Join-Path $dir 'hoek-session.exe'
+        $legacy.Save()
+    }
     # NSIS should reuse a previously selected /D directory when updater invokes a new installer with no /D.
     $repeat = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
     if ($repeat.ExitCode -ne 0 -or (Get-ItemProperty $reg).InstallLocation -ne $dir) { throw 'Upgrade lost original path' }
-    $programs = [Environment]::GetFolderPath('Programs')
-    $shortcut = Join-Path $programs 'Hoek\Deactivate Hoek.lnk'
-    if (-not (Test-Path $shortcut)) { throw 'Deactivate shortcut missing' }
-    $ws = New-Object -ComObject WScript.Shell
+    $shortcut = Join-Path $menu 'Hoek.lnk'
+    if (-not (Test-Path $shortcut)) { throw 'Hub shortcut missing' }
+    $links = @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk' -File)
+    if ($links.Count -ne 1 -or $links[0].Name -ne 'Hoek.lnk') { throw 'Legacy shortcut migration failed' }
     $link = $ws.CreateShortcut($shortcut)
-    if ($link.Arguments -ne '--deactivate' -or $link.TargetPath -ne (Join-Path $dir 'hoek-session.exe')) { throw 'Deactivate shortcut target mismatch' }
+    if ($link.Arguments -ne '--hub' -or $link.TargetPath -ne (Join-Path $dir 'hoek-launcher.exe')) { throw 'Hub shortcut target mismatch' }
     # The command is idempotent on a clean desktop: must not start any session.
     $deactivate = Start-Process -FilePath (Join-Path $dir 'hoek-session.exe') -ArgumentList '--deactivate' -PassThru
     if (-not $deactivate.WaitForExit(15000)) { $deactivate.Kill(); throw 'Deactivate timed out on clean desktop' }
@@ -38,7 +73,7 @@ try {
     $u = Start-Process -FilePath (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
     if ($u.ExitCode -ne 0) { throw "Uninstall failed: $($u.ExitCode)" }
     for ($i=0; $i -lt 100 -and (Test-Path $reg); $i++) { Start-Sleep -Milliseconds 100 }
-    if ((Test-Path $reg) -or (Test-Path (Join-Path $dir 'hoek-session.exe'))) { throw 'Uninstall incomplete' }
+    if ((Test-Path $reg) -or (Test-Path (Join-Path $dir 'hoek-session.exe')) -or (Test-Path $menu)) { throw 'Uninstall incomplete' }
     if ((Get-Content -LiteralPath $cfg -Raw) -ne 'test_marker = "keep"') { throw 'User configuration was changed' }
 } finally {
     # This profile did not exist before the test, but remove only our sentinel and test trust config.

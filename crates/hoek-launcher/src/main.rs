@@ -4,10 +4,17 @@
 mod search;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod hub;
 
 #[cfg(windows)]
 fn main() {
-    if let Err(message) = win::run() {
+    let result=if std::env::args_os().nth(1).is_some_and(|s|s=="--hub"){
+        hub::run()
+    }else{
+        win::run()
+    };
+    if let Err(message) = result {
         win::report(&message);
         std::process::exit(1);
     }

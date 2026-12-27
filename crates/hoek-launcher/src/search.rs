@@ -7,12 +7,17 @@ pub struct Entry {
     pub path: PathBuf,
     key: String,
     group: String,
+    initials: String,
 }
 
 impl Entry {
     pub fn new(label: String, group: String, path: PathBuf) -> Self {
+        let key = label.to_lowercase();
+        let initials = key.split(|c: char| !c.is_alphanumeric())
+            .filter_map(|word| word.chars().next()).collect();
         Self {
-            key: label.to_lowercase(),
+            key,
+            initials,
             label,
             group: group.to_lowercase(),
             path,
@@ -36,23 +41,64 @@ pub fn distinguish_duplicates(entries: &mut [Entry]) {
     }
 }
 
-/// Rank exact/prefix matches first, then all-token matches in name and folder.
-/// Lower score is better. Results are stable regardless of file-system enumeration order.
+/// A bounded subsequence score, favoring contiguous characters and short gaps.
+/// Tokens shorter than three characters and punctuation are never fuzzed.
+/// Accept typing "vscode" or "vsc" for "Visual Studio Code", but not random
+/// distant letters in lengthy shortcut names.
+fn fuzzy_score(entry: &Entry, token: &str) -> Option<usize> {
+    let len = token.chars().count();
+    if len < 3 || !token.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    if entry.initials.starts_with(token) {
+        return Some(entry.initials.chars().count().saturating_sub(len));
+    }
+    let mut wanted = token.chars();
+    let mut current = wanted.next()?;
+    let mut first = None;
+    for (index, ch) in entry.key.chars().enumerate() {
+        if ch != current { continue; }
+        let start = *first.get_or_insert(index);
+        if let Some(next) = wanted.next() {
+            current = next;
+        } else {
+            let gaps = index + 1 - start - len;
+            if gaps <= len * 2 + 2 && start <= 12 {
+                return Some(8 + gaps * 2 + start);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Rank exact/prefix, all-token direct name/folder matches, then bounded
+/// acronym/subsequence matches. Stable tie-breaks are independent of scan order.
 pub fn filter(entries: &[Entry], input: &str, limit: usize) -> Vec<usize> {
+    if limit == 0 { return Vec::new(); }
     let query = input.trim().to_lowercase();
     let tokens: Vec<_> = query.split_whitespace().collect();
     let mut hits = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
         let rank = if tokens.is_empty() || entry.key == query {
-            0
+            (0, 0)
         } else if entry.key.starts_with(&query) {
-            1
+            (1, 0)
         } else if tokens.iter().all(|t| entry.key.contains(t)) {
-            2
+            (2, 0)
         } else if tokens.iter().all(|t| entry.key.contains(t) || entry.group.contains(t)) {
-            3
+            (3, 0)
         } else {
-            continue;
+            let mut score = 0usize;
+            let mut matches = true;
+            for token in &tokens {
+                if entry.key.contains(token) { continue; }
+                if entry.group.contains(token) { score += 12; continue; }
+                if let Some(n) = fuzzy_score(entry, token) { score += n; }
+                else { matches = false; break; }
+            }
+            if !matches { continue; }
+            (4, score)
         };
         hits.push((rank, &entry.key, &entry.group, &entry.path, i));
     }
@@ -61,7 +107,7 @@ pub fn filter(entries: &[Entry], input: &str, limit: usize) -> Vec<usize> {
         hits.truncate(limit);
     }
     hits.sort_unstable();
-    hits.into_iter().take(limit).map(|h| h.4).collect()
+    hits.into_iter().map(|h| h.4).collect()
 }
 
 #[cfg(test)]
@@ -90,6 +136,22 @@ mod tests {
         assert!(apps[1].label.contains("Program B"));
         assert_eq!(apps[2].label, "Reader");
         assert_eq!(filter(&apps, "tools", 2), [0,1]);
+    }
+    #[test]
+    fn fuzzy_direct_matches_first_and_acronyms() {
+        let apps = [app("Visual Studio Code", ""), app("VSC Viewer", ""), app("Video Sync Console", ""), app("V Z C", "")];
+        assert_eq!(filter(&apps, "vsc", 20)[0], 1);
+        assert!(filter(&apps, "vscode", 20).contains(&0));
+        assert!(filter(&apps, "vsc", 20).contains(&2));
+        assert!(!filter(&apps, "vsc", 20).contains(&3));
+        assert!(filter(&apps, "vc", 20).is_empty());
+    }
+    #[test]
+    fn fuzzy_rejects_long_gappy_and_punctuation_queries() {
+        let apps = [app("a12345678901234567890b12345678901234567890c", ""), app("foo bar baz", "")];
+        assert!(filter(&apps, "abc", 20).is_empty());
+        assert!(filter(&apps, "f/b", 20).is_empty());
+        assert_eq!(filter(&apps, "fbb", 20), [1]);
     }
     #[test]
     fn empty_query_is_bounded_and_sorted() {

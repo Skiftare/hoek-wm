@@ -115,25 +115,27 @@ pub fn class(id: Id) -> String {
     let n = unsafe { GetClassNameW(hwnd(id), w.as_mut_ptr(), w.len() as i32) };
     String::from_utf16_lossy(&w[..n.max(0) as usize])
 }
-pub fn exe_name(pid: u32) -> String {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return String::new();
-        }
-        let mut w = [0u16; 1024];
-        let mut n = w.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, w.as_mut_ptr(), &mut n) != 0;
+pub fn exe_path(pid:u32)->Option<std::path::PathBuf>{
+    use std::{ffi::OsString,os::windows::ffi::OsStringExt};
+    unsafe{
+        let h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,pid);
+        if h.is_null(){return None}
+        let mut w=vec![0u16;32768];let mut n=w.len() as u32;
+        let ok=QueryFullProcessImageNameW(h,0,w.as_mut_ptr(),&mut n)!=0;
         CloseHandle(h);
-        if !ok {
-            return String::new();
-        }
-        String::from_utf16_lossy(&w[..n as usize])
-            .rsplit('\\')
-            .next()
-            .unwrap_or("")
-            .to_owned()
+        if !ok || n==0 || n as usize>w.len(){return None}
+        Some(std::path::PathBuf::from(OsString::from_wide(&w[..n as usize])))
     }
+}
+pub fn exe_name(pid:u32)->String{
+    exe_path(pid).and_then(|path|path.file_name().map(|name|name.to_string_lossy().into_owned())).unwrap_or_default()
+}
+/// Exact canonical sibling path, not just a plausible basename/window class.
+/// If either executable identity cannot be resolved, leave it alone.
+pub fn sibling_process(pid:u32,names:&[&str])->bool{
+    let Some(actual)=exe_path(pid).and_then(|path|std::fs::canonicalize(path).ok())else{return false};
+    let Ok(here)=std::env::current_exe()else{return false};
+    names.iter().any(|name|std::fs::canonicalize(here.with_file_name(name)).is_ok_and(|candidate|candidate==actual))
 }
 pub fn eligible(id: Id) -> bool {
     unsafe {

@@ -14,7 +14,7 @@ use std::{
 use winapi::{
     shared::{
         minwindef::{LPARAM, LRESULT, UINT, WPARAM},
-        windef::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, HWND, POINT, RECT},
+        windef::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, HWND, POINT, RECT},
         winerror::ERROR_ALREADY_EXISTS,
     },
     um::{
@@ -24,14 +24,23 @@ use winapi::{
         libloaderapi::GetModuleHandleW,
         minwinbase::SYSTEMTIME,
         objbase::COINIT_APARTMENTTHREADED,
+        processthreadsapi::OpenProcess,
         shellapi::*,
-        synchapi::CreateMutexW,
+        synchapi::{CreateMutexW,WaitForSingleObject},
         sysinfoapi::GetLocalTime,
-        winbase::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+        winbase::{GetSystemPowerStatus,QueryFullProcessImageNameW,SYSTEM_POWER_STATUS,WAIT_FAILED,WAIT_OBJECT_0,INFINITE},
+        winnt::{HANDLE,PROCESS_QUERY_LIMITED_INFORMATION,SYNCHRONIZE},
         winuser::*,
     },
 };
 const CLASS: &str = "HoekPanelWindow";
+const CONTROLLER: &str = "HoekControllerWindow";
+const READY: &str = "Hoek.PanelReady";
+const BOTTOM: &str = "Hoek.PanelBottom";
+unsafe fn clear_readiness(hwnd: HWND) {
+    RemovePropW(hwnd, wide(READY).as_ptr());
+    RemovePropW(hwnd, wide(BOTTOM).as_ptr());
+}
 const APPBAR: u32 = WM_APP + 67;
 const ACTION: u32 = WM_APP + 68;
 const PAINT: usize = 1;
@@ -120,6 +129,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) 
             _ => 0,
         },
         WM_DESTROY => {
+            clear_readiness(hwnd);
             KillTimer(hwnd, 1);
             SHAppBarMessage(ABM_REMOVE, &mut bar(hwnd));
             PostQuitMessage(0);
@@ -155,6 +165,46 @@ impl Drop for Window {
 fn app_window(class: &str) -> HWND {
     unsafe { FindWindowW(wide(class).as_ptr(), null()) }
 }
+// Keep a real process handle rather than relying on a recycled HWND/PID.
+// This handle is waited on together with UI messages; no additional timer.
+struct Peer {
+    hwnd:HWND,
+    pid:u32,
+    process:HANDLE,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {unsafe {CloseHandle(self.process);}}
+}
+unsafe fn hwnd_pid(hwnd:HWND)->u32 {
+    let mut pid=0u32;
+    GetWindowThreadProcessId(hwnd,&mut pid);
+    pid
+}
+impl Peer {
+    unsafe fn open(hwnd:HWND,expected:&[&str])->Option<Self> {
+        if hwnd.is_null() || IsWindow(hwnd)==0{return None;}
+        let pid=hwnd_pid(hwnd);
+        if pid==0{return None;}
+        let process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid);
+        if process.is_null(){return None;}
+        let peer=Self{hwnd,pid,process};
+        let mut path=vec![0u16;32768];
+        let mut len=path.len() as u32;
+        if QueryFullProcessImageNameW(process,0,path.as_mut_ptr(),&mut len)==0{return None;}
+        path.truncate(len as usize);
+        let path=PathBuf::from(String::from_utf16_lossy(&path));
+        let current=std::env::current_exe().ok()?;
+        let same_install=path.parent()?.to_string_lossy().eq_ignore_ascii_case(&current.parent()?.to_string_lossy());
+        let name=path.file_name()?.to_str()?;
+        if same_install && expected.iter().any(|e|name.eq_ignore_ascii_case(e)) && peer.live_window() {
+            Some(peer)
+        } else {None}
+    }
+    unsafe fn live_window(&self)->bool {
+        IsWindow(self.hwnd)!=0 && hwnd_pid(self.hwnd)==self.pid &&
+            WaitForSingleObject(self.process,0)==winapi::shared::winerror::WAIT_TIMEOUT
+    }
+}
 pub fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let mut path = None;
@@ -175,8 +225,12 @@ pub fn run() -> Result<(), String> {
     }
     if stop {
         let hwnd = app_window(CLASS);
-        if !hwnd.is_null() && unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
-            return Err(last());
+        if !hwnd.is_null() {
+            let peer=unsafe{Peer::open(hwnd,&["hoek-panel.exe"])}
+                .ok_or("Cannot verify the running panel executable. Nothing was closed.")?;
+            if !unsafe{peer.live_window()} || unsafe{PostMessageW(hwnd,WM_CLOSE,0,0)}==0 {
+                return Err("The verified Hoek panel could not be closed.".into());
+            }
         }
         return Ok(());
     }
@@ -199,7 +253,10 @@ pub fn run() -> Result<(), String> {
         if err == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() &&
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).is_null() {
+            SetProcessDPIAware();
+        }
         let hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
         if hr < 0 {
             return Err(format!("COM startup: 0x{:08X}", hr as u32));
@@ -256,18 +313,32 @@ pub fn run() -> Result<(), String> {
             hot: layout::Hot::None,
             pressed: layout::Hot::None,
             tracking: false,
+            controller:None,
+            hidden_for_arrange:false,
         };
         panel.register()?;
         panel.position()?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        panel.paint_and_ready(&mut renderer)?;
         panel.clock_timer()?;
         loop {
-            let mut msg: MSG = zeroed();
-            match GetMessageW(&mut msg, null_mut(), 0, 0) {
-                -1 => return Err(last()),
-                0 => return Ok(()),
-                _ => {}
+            // Wait for either messages or a real attached daemon process exit.
+            // A standalone panel waits only for UI messages and the clock.
+            let (count,handles)=match panel.controller.as_ref() {
+                Some(peer)=>(1,&peer.process as *const HANDLE),
+                None=>(0,null()),
+            };
+            let ready=MsgWaitForMultipleObjectsEx(count,handles,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if ready==WAIT_FAILED{return Err(last());}
+            if count!=0 && ready==WAIT_OBJECT_0 {
+                // Unexpected daemon death: release our AppBar immediately. The native
+                // journal owns taskbar/window recovery; do not modify those here.
+                return Ok(());
             }
+            let mut msg:MSG=zeroed();
+            if PeekMessageW(&mut msg,null_mut(),0,0,PM_REMOVE)==0 {continue;}
+            if msg.message==WM_QUIT {return Ok(());}
+
             // WM_DESTROY posts WM_QUIT, which may sit behind queued actions.
             // Never send a new reservation or render against a dead HWND.
             if IsWindow(hwnd) == 0 {
@@ -275,15 +346,19 @@ pub fn run() -> Result<(), String> {
             }
             if msg.hwnd == hwnd && msg.message == ACTION {
                 match msg.wParam {
-                    PAINT => panel.paint(&mut renderer)?,
+                    PAINT => {
+                        if !panel.hidden_for_arrange {panel.paint(&mut renderer)?;}
+                    }
                     ARRANGE => {
+                        clear_readiness(hwnd);
                         panel.position()?;
-                        InvalidateRect(hwnd, null(), 0);
+                        if !panel.hidden_for_arrange {panel.paint_and_ready(&mut renderer)?;}
                     }
                     RESHELL => {
+                        clear_readiness(hwnd);
                         panel.register()?;
                         panel.position()?;
-                        InvalidateRect(hwnd, null(), 0);
+                        if !panel.hidden_for_arrange {panel.paint_and_ready(&mut renderer)?;}
                     }
                     CHANGED => {
                         SHAppBarMessage(ABM_WINDOWPOSCHANGED, &mut bar(hwnd));
@@ -351,14 +426,14 @@ pub fn run() -> Result<(), String> {
                         );
                     }
                     WINDOW_ARRANGE => {
-                        ShowWindow(
-                            hwnd,
-                            if msg.lParam != 0 {
-                                SW_HIDE
-                            } else {
-                                SW_SHOWNOACTIVATE
-                            },
-                        );
+                        panel.hidden_for_arrange=msg.lParam!=0;
+                        if panel.hidden_for_arrange {
+                            clear_readiness(hwnd);
+                            ShowWindow(hwnd,SW_HIDE);
+                        } else {
+                            ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+                            panel.paint_and_ready(&mut renderer)?;
+                        }
                     }
                     MENU => panel.context_menu(),
                     _ => {}
@@ -370,11 +445,13 @@ pub fn run() -> Result<(), String> {
         }
     }
 }
-fn launch(path: Option<&Path>) -> Result<(), String> {
+fn launch(path: Option<&Path>) -> Result<(), String> { launch_palette(path,false) }
+fn launch_palette(path:Option<&Path>,hub:bool)->Result<(),String> {
     let target = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("hoek-launcher.exe");
     let mut cmd = Command::new(&target);
+    if hub { cmd.arg("--hub"); }
     if let Some(p) = path {
         cmd.arg("--config").arg(p);
     }
@@ -406,6 +483,8 @@ struct Panel {
     hot: layout::Hot,
     pressed: layout::Hot,
     tracking: bool,
+    controller:Option<Peer>,
+    hidden_for_arrange:bool,
 }
 impl Panel {
     unsafe fn action_at(&self, param: isize) -> layout::Hot {
@@ -512,7 +591,28 @@ impl Panel {
         }
         Ok(())
     }
-    unsafe fn paint(&self, renderer: &mut Renderer) -> Result<(), String> {
+    unsafe fn paint_and_ready(&mut self,renderer:&mut Renderer)->Result<(),String> {
+        if IsWindowVisible(self.hwnd)==0 {return Err("Hoek panel is not visible.".into());}
+        let (w,h,_)=self.dimensions();
+        if w==0 || h==0 {return Err("Hoek panel has no drawable area.".into());}
+        self.paint(renderer)?;
+        // Publish the edge before Ready; a taskbar replacement must never
+        // accept a ready top-edge panel.
+        if self.cfg.panel.edge == Edge::Bottom {
+            if SetPropW(self.hwnd,wide(BOTTOM).as_ptr(),1usize as HANDLE)==0 {
+                clear_readiness(self.hwnd);
+                return Err("Could not publish panel edge.".into());
+            }
+        } else {
+            RemovePropW(self.hwnd,wide(BOTTOM).as_ptr());
+        }
+        if SetPropW(self.hwnd,wide(READY).as_ptr(),1usize as HANDLE)==0 {
+            clear_readiness(self.hwnd);
+            return Err("Could not register panel readiness.".into());
+        }
+        Ok(())
+    }
+    unsafe fn paint(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let (w, h, d) = self.dimensions();
         let mut now: SYSTEMTIME = zeroed();
         GetLocalTime(&mut now);
@@ -528,32 +628,34 @@ impl Panel {
         } else {
             None
         };
-        let wm = app_window("HoekControllerWindow");
-        let ws = if wm.is_null() {
-            None
-        } else {
-            let v = GetPropW(wm, wide("Hoek.ActiveWorkspace").as_ptr()) as usize;
-            if (1..=9).contains(&v) {
-                Some(v as u8)
-            } else {
-                None
-            }
-        };
-        let workspace_count=if wm.is_null(){None}else{
-            let value=GetPropW(wm,wide("Hoek.WorkspaceCount").as_ptr()) as usize;
-            if (1..=9).contains(&value){Some(value as u8)}else{None}
-        };
-        let managed_count=if wm.is_null(){None}else{
-            (GetPropW(wm,wide("Hoek.ManagedCount").as_ptr()) as usize).checked_sub(1)
+        if self.controller.is_none() {
+            self.controller=Peer::open(app_window(CONTROLLER),&["hoek-wm.exe","hoek-session.exe"]);
+        }
+        let wm=self.controller.as_ref().filter(|peer|peer.live_window())
+            .map_or(null_mut(),|peer|peer.hwnd);
+        let (ws,workspace_count,managed_count)=if wm.is_null(){(None,None,None)}else{
+            let active=GetPropW(wm,wide("Hoek.ActiveWorkspace").as_ptr()) as usize;
+            let count=GetPropW(wm,wide("Hoek.WorkspaceCount").as_ptr()) as usize;
+            let (active,count)=layout::workspace_status(active,count);
+            (active,count,layout::managed_count(GetPropW(wm,wide("Hoek.ManagedCount").as_ptr()) as usize))
         };
         let focused_title=if wm.is_null(){None}else{
-            let managed=GetPropW(wm,wide("Hoek.FocusedWindow").as_ptr()) as HWND;
-            // Accept only the live foreground HWND published by our WM.
-            // GetWindowTextW retrieves the top-level caption, not browser DOM or UI content.
-            if !managed.is_null() && IsWindow(managed)!=0 && managed==GetForegroundWindow() {
+            let key=wide("Hoek.FocusedWindow");
+            let pid_key=wide("Hoek.FocusedPid");
+            let managed=GetPropW(wm,key.as_ptr()) as HWND;
+            let pid=GetPropW(wm,pid_key.as_ptr()) as usize;
+            // Accept only the live foreground HWND published by our WM, also
+            // corroborated by the manager's recorded process ID.
+            if !managed.is_null() && IsWindow(managed)!=0 && managed==GetForegroundWindow() &&
+                layout::matches_focused_pid(pid,hwnd_pid(managed)) {
                 let mut title=[0u16;257];
                 let copied=GetWindowTextW(managed,title.as_mut_ptr(),title.len() as i32);
-                if copied>0 {Some(String::from_utf16_lossy(&title[..copied as usize]))} else {None}
+                // Recheck identity after reading caption in case of focus change
+                // or an HWND value recycling to another process mid-read.
+                if copied>0 && managed==GetForegroundWindow() && layout::matches_focused_pid(pid,hwnd_pid(managed))
+                    && GetPropW(wm,key.as_ptr()) as HWND==managed && GetPropW(wm,pid_key.as_ptr()) as usize==pid {
+                    Some(String::from_utf16_lossy(&title[..copied as usize]))
+                } else {None}
             } else {None}
         };
         // One reconstruction on device loss; no busy retry loop if the adapter is gone.
@@ -593,9 +695,13 @@ impl Panel {
             return;
         }
         AppendMenuW(menu, MF_STRING, 1, wide("Open apps").as_ptr());
+        AppendMenuW(menu,MF_STRING,4,wide("Open Hoek settings").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 3, wide("Deactivate Hoek").as_ptr());
-        AppendMenuW(menu, MF_STRING, 2, wide("Exit panel only").as_ptr());
+        // Avoid leaving a replacement session without its custom panel.
+        if self.controller.is_none() || !self.cfg.desktop.replace_taskbar {
+            AppendMenuW(menu,MF_STRING,2,wide("Exit panel only").as_ptr());
+        }
         let mut p: POINT = zeroed();
         GetCursorPos(&mut p);
         // Temporarily activate only in response to deliberate right-click. This
@@ -636,6 +742,9 @@ impl Panel {
                 if let Err(e) = deactivate() {
                     report(&e);
                 }
+            }
+            4 => {
+                if let Err(e)=launch_palette(self.path.as_deref(),true) {report(&e);}
             }
             _ => {}
         }

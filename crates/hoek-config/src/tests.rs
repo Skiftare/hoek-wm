@@ -361,3 +361,22 @@ fn only_complete_old_stock_binding_profile_migrates() {
     assert!(alternate.bindings().unwrap().contains(&Binding { action: "focus-right".into(), modifiers: 3, vk: b'L'.into() }));
 }
 
+
+#[test]
+fn fallback_only_for_exact_stock_windows_shortcuts() {
+    let c=Config::default();
+    let b=c.bindings().unwrap();
+    let lookup = |name:&str| b.iter().find(|b| b.action==name).unwrap();
+    for (name,key) in [("focus-left",u32::from(b'H')),("focus-right",u32::from(b'L')),("focus-up",u32::from(b'K')),("focus-down",u32::from(b'J')),("terminal",0x0d),("workspace-1",u32::from(b'1')),("workspace-9",u32::from(b'9'))] {
+        assert_eq!(c.fallback_binding(lookup(name)),Some(Binding{action:name.into(),modifiers:11,vk:key}));
+    }
+    assert!(c.fallback_binding(lookup("move-left")).is_none());
+    assert!(c.fallback_binding(lookup("quit")).is_none());
+    assert!(c.fallback_binding(&Binding{action:"focus-right".into(),modifiers:8,vk:u32::from(b'L')}).is_none());
+    let custom=Config::from_toml("[hotkeys.bindings]\nterminal='Win+Shift+Enter'").unwrap();
+    let b=custom.bindings().unwrap();
+    assert!(custom.fallback_binding(b.iter().find(|b|b.action=="terminal").unwrap()).is_none());
+    let alt=Config::from_toml("[hotkeys]\nmod='Win'").unwrap();
+    let b=alt.bindings().unwrap();
+    assert!(alt.fallback_binding(b.iter().find(|b|b.action=="terminal").unwrap()).is_none());
+}

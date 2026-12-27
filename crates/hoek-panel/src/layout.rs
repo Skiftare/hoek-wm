@@ -82,6 +82,18 @@ pub fn fit_title(title:&str,width:f32)->String {
     if sanitized.chars().count()<=max_count {sanitized}
     else {sanitized.chars().take(max_count.saturating_sub(1)).chain(Some('…')).collect()}
 }
+/// Decode published scalar IPC values, rejecting an inconsistent snapshot
+/// during the controller's sequential property updates.
+pub fn workspace_status(active:usize, count:usize)->(Option<u8>,Option<u8>) {
+    let active=(1..=9).contains(&active).then_some(active as u8);
+    let count=(1..=9).contains(&count).then_some(count as u8)
+        .filter(|n| active.is_some_and(|a| a<=*n));
+    (active,count)
+}
+pub fn managed_count(encoded:usize)->Option<usize>{ encoded.checked_sub(1) }
+pub fn matches_focused_pid(published:usize, observed:u32)->bool {
+    observed!=0 && usize::try_from(observed).ok()==Some(published)
+}
 pub fn until_minute(sec: u16, ms: u16) -> u32 {
     (60_000_u32.saturating_sub(u32::from(sec) * 1000 + u32::from(ms))).max(10)
 }
@@ -94,6 +106,19 @@ pub fn inside_monitor(rect: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32))
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_inconsistent_or_invalid_controller_snapshot() {
+        assert_eq!(workspace_status(2,9),(Some(2),Some(9)));
+        assert_eq!(workspace_status(9,2),(Some(9),None));
+        assert_eq!(workspace_status(0,9),(None,None));
+        assert_eq!(workspace_status(10,10),(None,None));
+        assert_eq!(managed_count(0),None);
+        assert_eq!(managed_count(1),Some(0));
+        assert_eq!(managed_count(5),Some(4));
+        assert!(matches_focused_pid(42,42));
+        assert!(!matches_focused_pid(42,43));
+        assert!(!matches_focused_pid(0,0));
+    }
     #[test]
     fn nine_created_workspace_indicators_fit_wide_panel() {
         let wide=workspace_slot(1280.,38.,Some(9)).unwrap();

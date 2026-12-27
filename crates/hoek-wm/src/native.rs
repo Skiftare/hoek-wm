@@ -122,6 +122,7 @@ struct Controller {
     mutex: HANDLE,
     hooks: Vec<HWINEVENTHOOK>,
     keys: Vec<i32>,
+    hotkey_props:Vec<Vec<u16>>,
 }
 impl Controller {
     fn new() -> Result<Option<Self>, String> {
@@ -140,6 +141,7 @@ impl Controller {
                 mutex,
                 hooks: Vec::new(),
                 keys: Vec::new(),
+                hotkey_props:Vec::new(),
             };
             let instance = GetModuleHandleW(null());
             let class = os::wide("HoekControllerWindow");
@@ -234,9 +236,10 @@ impl Drop for Controller {
         unsafe {
             if !self.handle.is_null() {
                 RemovePropW(self.handle, os::wide("Hoek.ActiveWorkspace").as_ptr());
-                for prop in ["Hoek.FocusedWindow","Hoek.ManagedCount","Hoek.WorkspaceCount"] {
+                for prop in ["Hoek.FocusedWindow","Hoek.FocusedPid","Hoek.ManagedCount","Hoek.WorkspaceCount"] {
                     RemovePropW(self.handle,os::wide(prop).as_ptr());
                 }
+                for prop in self.hotkey_props.drain(..){RemovePropW(self.handle,prop.as_ptr());}
                 DestroyWindow(self.handle);
             }
             if !self.mutex.is_null() {
@@ -263,13 +266,21 @@ fn publish(h: HWND, msg: u32, last: &mut u8, n: u8) {
         }
     }
 }
-fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (usize,usize,u8),mgr:&Manager){
+fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (usize,u32,usize,u8),mgr:&Manager){
     publish(h,ws,previous_ws,mgr.workspace());
-    let (focused,count)=mgr.status();let workspaces=mgr.workspace_count();
-    let next=(focused,count,workspaces);if *previous==next{return}
+    let (focused,pid,count)=mgr.status();let workspaces=mgr.workspace_count();
+    let next=(focused,pid,count,workspaces);if *previous==next{return}
     unsafe{
         let focus_key=os::wide("Hoek.FocusedWindow");
-        let ok=if focused==0{RemovePropW(h,focus_key.as_ptr());true}else{SetPropW(h,focus_key.as_ptr(),focused as HANDLE)!=0};
+        let pid_key=os::wide("Hoek.FocusedPid");
+        let ok=if focused==0{
+            RemovePropW(h,focus_key.as_ptr());RemovePropW(h,pid_key.as_ptr());true
+        }else{
+            // The PID is the claimed identity, not a fresh lookup of an
+            // HWND that could have been reused between calls.
+            SetPropW(h,pid_key.as_ptr(),pid as usize as HANDLE)!=0
+                && SetPropW(h,focus_key.as_ptr(),focused as HANDLE)!=0
+        };
         let count_ok=SetPropW(h,os::wide("Hoek.ManagedCount").as_ptr(),(count+1) as HANDLE)!=0;
         let ws_ok=SetPropW(h,os::wide("Hoek.WorkspaceCount").as_ptr(),workspaces as usize as HANDLE)!=0;
         if ok && count_ok && ws_ok{
@@ -279,11 +290,19 @@ fn publish_status(h:HWND,ws:u32,status:u32,previous_ws:&mut u8,previous:&mut (us
 }
 /// A successful spawn is not proof of a functioning panel. Before changing
 /// native taskbar settings, wait briefly for a genuine Hoek panel HWND.
-fn wait_panel()->Result<(),String>{
-    let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
+fn wait_panel(owned:&mut Option<OwnedPanel>)->Result<(),String>{
+    let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
     while std::time::Instant::now()<until {
         let h=unsafe{FindWindowW(os::wide("HoekPanelWindow").as_ptr(),null())};
-        if !h.is_null() && os::exe_name(os::pid(h as usize)).eq_ignore_ascii_case("hoek-panel.exe"){return Ok(())}
+        let spawned_pid=if let Some(child)=owned.as_mut(){
+            if child.0.try_wait().map_err(|e|e.to_string())?.is_some(){return Err("Hoek panel exited before readiness; native taskbar unchanged".into())}
+            Some(child.0.id())
+        }else{None};
+        let pid=os::pid(h as usize);
+        if !h.is_null() && os::sibling_process(pid,&["hoek-panel.exe"])
+            && spawned_pid.is_none_or(|expected|expected==pid)
+            && unsafe{GetPropW(h,os::wide("Hoek.PanelReady").as_ptr())} as usize==1
+            && unsafe{GetPropW(h,os::wide("Hoek.PanelBottom").as_ptr())} as usize==1 {return Ok(())}
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Err("Hoek panel did not start; Windows taskbar was left unchanged".into())
@@ -303,7 +322,8 @@ impl Drop for OwnedPanel {
                     break;
                 }
                 let h = FindWindowW(os::wide("HoekPanelWindow").as_ptr(), null());
-                if !h.is_null() && os::pid(h as usize) == self.0.id() {
+                if !h.is_null() && os::pid(h as usize) == self.0.id()
+                    && os::sibling_process(self.0.id(),&["hoek-panel.exe"]) {
                     PostMessageW(h, WM_CLOSE, 0, 0);
                     WaitForSingleObject(child, 1000);
                     break;
@@ -315,7 +335,8 @@ impl Drop for OwnedPanel {
 fn launch_panel(path: Option<&Path>) -> Result<Option<OwnedPanel>, String> {
     let active = unsafe { FindWindowW(os::wide("HoekPanelWindow").as_ptr(), null()) };
     if !active.is_null() {
-        return Ok(None);
+        if os::sibling_process(os::pid(active as usize),&["hoek-panel.exe"]){return Ok(None)}
+        return Err("A different Hoek installation owns the panel window; close that copy first. Native taskbar unchanged.".into())
     }
     let mut cmd = std::process::Command::new(
         env::current_exe()
@@ -342,8 +363,8 @@ fn close_component(class: &str, expected: &[&str], msg: u32, timeout: u32) -> Re
         }
         let pid = os::pid(h as usize);
         let name = os::exe_name(pid);
-        if !expected.iter().any(|e| name.eq_ignore_ascii_case(e)) {
-            return Err(format!("Unrecognized executable for {class}; not stopped"));
+        if !os::sibling_process(pid,expected) {
+            return Err(format!("Different or unverifiable Hoek installation owns {class}; not stopped"));
         }
         let proc = OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -356,7 +377,10 @@ fn close_component(class: &str, expected: &[&str], msg: u32, timeout: u32) -> Re
                 std::io::Error::last_os_error()
             ));
         }
-        let sent = os::exists(h as usize, pid) && PostMessageW(h, msg, 0, 0) != 0;
+        // Recheck the exact sibling after opening the process handle, reducing
+        // PID/HWND recycle races before the graceful close message.
+        let sent = os::exists(h as usize, pid) && os::sibling_process(pid,expected)
+            && PostMessageW(h, msg, 0, 0) != 0;
         let exited = WaitForSingleObject(proc, if sent { timeout } else { 0 }) == WAIT_OBJECT_0;
         let mut code = 0;
         let known = exited && GetExitCodeProcess(proc, &mut code) != 0;
@@ -391,7 +415,7 @@ fn recover_inactive()->Result<(),String>{
         let panel_ok=panel_result.is_ok();
         if let Err(e)=panel_result{errors.push(e);}
         if let Err(e)=launcher_result{errors.push(e);}
-        let taskbar_result=crate::taskbar::recover_pending();
+        let taskbar_result=if panel_ok{crate::taskbar::recover_pending()}else{Err("Native taskbar recovery postponed until the existing Hoek panel has closed".into())};
         let taskbar_ok=taskbar_result.is_ok();
         if let Err(e)=taskbar_result{errors.push(format!("Taskbar recovery: {e}"));}
         if panel_ok && taskbar_ok {
@@ -428,44 +452,92 @@ fn quit_existing()->Result<(),String>{
     if let Err(e)=recover_inactive(){errors.push(e);}
     if errors.is_empty(){Ok(())}else{Err(format!("Deactivation incomplete:\n{}",errors.join("\n")))}
 }
-fn show_hotkey_conflicts(failures:Vec<String>){
-    if failures.is_empty(){return}
-    let text=format!("Some Hoek shortcuts are unavailable or reserved by Windows:\n{}\n\nNative Windows behavior is preserved for unavailable shortcuts. Edit Hoek config and run hoek-wm.exe --check-hotkeys to test alternatives.",failures.join("\n"));
-    let _=std::thread::Builder::new().name("hoek-hotkey-diagnostic".into()).spawn(move||unsafe{
-        MessageBoxW(null_mut(),os::wide(&text).as_ptr(),os::wide("Hoek — hotkeys").as_ptr(),MB_OK|MB_ICONWARNING);
-    });
+use crate::hotkeys::{Chord,protected,can_fallback,diagnostic_bit};
+struct Registration {
+    action:String,
+    id:i32,
+    requested:Chord,
+    effective:Option<Chord>,
+    primary_error:Option<u32>,
+    failure:Option<u32>,
 }
-fn check_hotkeys(bindings: &[hoek_config::Binding]) -> Result<(), String> {
-    println!("Probe of OS-global registrations; run while Hoek is inactive. This cannot detect app-local shortcuts such as AltGr/IDE bindings.");
-    let mut failures = 0;
-    for (i, b) in bindings.iter().enumerate() {
-        let id = i as i32 + 1;
-        if crate::hotkeys::protected(b.modifiers,b.vk){
-            failures+=1;println!("PROTECTED {:<23} modifiers={:#x} vk={:#x}: native Windows security shortcut",b.action,b.modifiers,b.vk);continue;
+fn try_register(hwnd:HWND,id:i32,chord:Chord)->Result<(),u32>{
+    if protected(chord.mods,chord.vk){return Err(0)}
+    unsafe{
+        if RegisterHotKey(hwnd,id,chord.mods|MOD_NOREPEAT,chord.vk)!=0{Ok(())}
+        else {Err(GetLastError())}
+    }
+}
+/// Register all requested shortcuts before attempting any fallbacks. A
+/// fallback never steals another configured chord, or overrides a native key
+/// through keyboard hooks. Only explicit allowlisted defaults and error 1409.
+fn register_plan(hwnd:HWND,cfg:&hoek_config::Config,bindings:&[hoek_config::Binding])->Vec<Registration>{
+    let primary=bindings.iter().map(|b|Chord{mods:b.modifiers,vk:b.vk}).collect::<Vec<_>>();
+    let mut occupied=primary.clone();
+    let mut result=bindings.iter().enumerate().map(|(i,b)|{
+        let id=i as i32+1;let requested=primary[i];
+        match try_register(hwnd,id,requested){
+            Ok(())=>Registration{action:b.action.clone(),id,requested,effective:Some(requested),primary_error:None,failure:None},
+            Err(e)=>Registration{action:b.action.clone(),id,requested,effective:None,primary_error:Some(e),failure:Some(e)},
         }
-        unsafe {
-            if RegisterHotKey(null_mut(), id, b.modifiers | MOD_NOREPEAT, b.vk) == 0 {
-                failures += 1;
-                println!(
-                    "UNAVAILABLE {:<23} modifiers={:#x} vk={:#x}: {}",
-                    b.action,
-                    b.modifiers,
-                    b.vk,
-                    std::io::Error::last_os_error()
-                );
-            } else {
-                UnregisterHotKey(null_mut(), id);
-                println!(
-                    "available   {:<23} modifiers={:#x} vk={:#x}",
-                    b.action, b.modifiers, b.vk
-                );
+    }).collect::<Vec<_>>();
+    // All exact registrations are now resolved; don't let retries compete with
+    // configured primaries, including an alternate action that didn't register.
+    for (reg,binding) in result.iter_mut().zip(bindings) {
+        let Some(error)=reg.primary_error else{continue};
+        let Some(fb)=cfg.fallback_binding(binding) else{continue};
+        let fallback=Chord{mods:fb.modifiers,vk:fb.vk};
+        if !can_fallback(reg.requested,fallback,error,&occupied){continue}
+        match try_register(hwnd,reg.id,fallback){
+            Ok(())=>{reg.effective=Some(fallback);reg.failure=None;occupied.push(fallback);}
+            Err(e)=>reg.failure=Some(e),
+        }
+    }
+    result
+}
+fn describe(reg:&Registration)->String {
+    let desired=reg.requested.label();
+    match reg.effective{
+        Some(chord) if chord==reg.requested=>format!("{}: {desired}",reg.action),
+        Some(chord)=>format!("{}: {desired} unavailable (Win32 {}), using {}",reg.action,reg.primary_error.unwrap_or(0),chord.label()),
+        None if reg.failure==Some(0)=>format!("{}: {desired} protected Windows security shortcut",reg.action),
+        None=>format!("{}: {desired} unavailable (Win32 {}; fallback error {:?})",reg.action,reg.primary_error.unwrap_or(0),reg.failure),
+    }
+}
+fn check_hotkeys(cfg:&hoek_config::Config,bindings:&[hoek_config::Binding])->Result<(),String>{
+    println!("Probe OS-global registrations while Hoek is inactive; app-local shortcuts and actual Windows routing require live testing. No hooks or window changes.");
+    let regs=register_plan(null_mut(),cfg,bindings);
+    let mut unavailable=0;let mut fallback=0;
+    for r in &regs{
+        if let Some(chord)=r.effective{
+            unsafe{UnregisterHotKey(null_mut(),r.id);}
+            if chord!=r.requested{fallback+=1;}
+        }else{unavailable+=1;}
+        println!("{}",describe(r));
+    }
+    println!("{fallback} using fallback; {unavailable} unavailable.");
+    if unavailable==0{Ok(())}else{Err(format!("{unavailable} global hotkeys unavailable"))}
+}
+impl Controller {
+    fn hotkey_property(&mut self,name:&str,value:usize){
+        let wide=os::wide(name);
+        unsafe{
+            if value!=0 && SetPropW(self.handle,wide.as_ptr(),value as HANDLE)!=0 {
+                self.hotkey_props.push(wide);
             }
         }
     }
-    if failures == 0 {
-        Ok(())
-    } else {
-        Err(format!("{failures} global hotkeys could not be registered"))
+    fn publish_hotkeys(&mut self,regs:&[Registration]){
+        let mut fallback_mask=0usize;let mut unavailable_mask=0usize;
+        for r in regs{
+            self.hotkey_property(&format!("Hoek.HotkeyRequested.{}",r.action),r.requested.pack());
+            if let Some(chord)=r.effective{
+                self.hotkey_property(&format!("Hoek.Hotkey.{}",r.action),chord.pack());
+                if chord!=r.requested{fallback_mask|=diagnostic_bit(&r.action);}
+            }else{unavailable_mask|=diagnostic_bit(&r.action);}
+        }
+        self.hotkey_property("Hoek.HotkeyFallbackMask",fallback_mask);
+        self.hotkey_property("Hoek.HotkeyUnavailableMask",unavailable_mask);
     }
 }
 pub fn run(with_panel: bool) -> Result<(), String> {
@@ -496,7 +568,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     let cfg = hoek_config::load(path.as_deref()).map_err(|e| e.to_string())?;
     let bindings = cfg.bindings().map_err(|e| e.to_string())?;
     if probing {
-        return check_hotkeys(&bindings);
+        return check_hotkeys(&cfg,&bindings);
     }
     unsafe {
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
@@ -504,54 +576,46 @@ pub fn run(with_panel: bool) -> Result<(), String> {
         }
     }
     let Some(mut control) = Controller::new()? else {
-        return if with_panel {
-            Ok(())
-        } else {
-            Err("already running (use --quit to stop)".into())
-        };
+        let active=unsafe{FindWindowW(os::wide("HoekControllerWindow").as_ptr(),null())};
+        if active.is_null() || !os::sibling_process(os::pid(active as usize),&["hoek-wm.exe","hoek-session.exe"]){
+            return Err("Another Hoek installation is running or starting; no windows or taskbar changes were made".into())
+        }
+        return if with_panel{Ok(())}else{Err("already running (use --quit to stop)".into())};
     };
-    let mut keys = HashMap::new();
-    let mut conflicts=Vec::new();
-    for (i, b) in bindings.iter().enumerate() {
-        let id = i as i32 + 1;
-        if crate::hotkeys::protected(b.modifiers,b.vk){
-            if b.action=="quit"{return Err("Quit hotkey must not use a protected Windows shortcut".into())}
-            conflicts.push(format!("{}: protected Windows security shortcut",b.action));continue;
+    let mut keys=HashMap::new();
+    let registrations=register_plan(control.handle,&cfg,&bindings);
+    for reg in &registrations{
+        if reg.effective.is_some(){
+            control.keys.push(reg.id);keys.insert(reg.id,reg.action.clone());
         }
-        if unsafe { RegisterHotKey(control.handle, id, b.modifiers | MOD_NOREPEAT, b.vk) } == 0 {
-            let why = std::io::Error::last_os_error();
-            if b.action == "quit" {
-                return Err(format!(
-                    "quit hotkey unavailable ({why}); no windows were touched"
-                ));
-            }
-            eprintln!("hoek-wm: hotkey '{}' unavailable: {why}", b.action);
-            conflicts.push(format!("{} (modifiers={:#x}, key={:#x}): {why}",b.action,b.modifiers,b.vk));
-            if !with_panel && b.action=="terminal"{crate::terminal::registration_failed(&why.to_string());}
-        } else {
-            control.keys.push(id);
-            keys.insert(id, b.action.clone());
-        }
+        if reg.effective!=Some(reg.requested){eprintln!("hoek-wm: {}",describe(reg));}
     }
-    if !keys.values().any(|a| a == "quit") {
-        return Err("a registered quit hotkey is required".into());
+    control.publish_hotkeys(&registrations);
+    if !keys.values().any(|action|action=="quit") {
+        return Err("The required quit hotkey could not be registered; no windows were touched".into());
     }
-    if with_panel{show_hotkey_conflicts(conflicts);}
     let journal=crate::recovery::NativeJournal::open()?;
     if journal.has_pending(){return Err("Hoek found pending window recovery. Run hoek-wm.exe --recover before starting another session. No windows were changed.".into())}
+    // The session singleton is already held and there are no unresolved window
+    // claims. Restore any stale taskbar transaction before claiming geometry.
+    // Close only a possible Hoek orphan when that transaction exists.
+    if crate::taskbar::has_pending()? {
+        close_component("HoekPanelWindow",&["hoek-panel.exe"],WM_CLOSE,2000)?;
+        crate::taskbar::recover_pending()?;
+    }
     control.listen()?;
     let panel_enabled=with_panel && cfg.panel.enabled;
     let replace_taskbar=panel_enabled && cfg.desktop.replace_taskbar;
     let mut wallpaper=crate::wallpaper::SessionWallpaper::start(if with_panel{cfg.desktop.wallpaper.asset_name()}else{None})?;
     let mut mgr=Manager::new(cfg,path.clone(),journal);
     mgr.capture_initial();
-    let owned_panel=if panel_enabled{launch_panel(path.as_deref())?}else{None};
-    if replace_taskbar{wait_panel()?;}
+    let mut owned_panel=if panel_enabled{launch_panel(path.as_deref())?}else{None};
+    if replace_taskbar{wait_panel(&mut owned_panel)?;}
     let mut taskbar=crate::taskbar::SessionTaskbar::start(replace_taskbar)?;
     let ws=unsafe{RegisterWindowMessageW(os::wide("Hoek.WorkspaceChanged.v1").as_ptr())};
     let status=unsafe{RegisterWindowMessageW(os::wide("Hoek.StatusChanged.v1").as_ptr())};
     let mut published=0;
-    let mut previous_status=(usize::MAX,usize::MAX,0);
+    let mut previous_status=(usize::MAX,0,usize::MAX,0);
     let mut timer=false;let mut ack_armed=false;
     mgr.reconcile(true,true,None);
     publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);

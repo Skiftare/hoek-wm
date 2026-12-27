@@ -403,6 +403,40 @@ impl Config {
             .map_or(WindowPolicy::Tile, |r| r.action)
     }
 
+    /// One conservative alternative for a stock Windows chord that the OS
+    /// refused to register. The host decides whether to try it after all
+    /// requested primary chords, and reports the actual mapping.
+    /// No fallback for custom action/chord choices or protected Win+L.
+    pub fn fallback_binding(&self, binding: &Binding) -> Option<Binding> {
+        let modifier = parse_modifiers(&self.hotkeys.modifier).ok()?;
+        let defaults = default_bindings();
+        let primary = defaults.get(&binding.action)?;
+        if self.hotkeys.bindings.get(&binding.action).is_some_and(|custom| custom != primary) {
+            return None;
+        }
+        let (primary_mods, primary_vk) = parse_chord(primary, modifier).ok()?;
+        if (primary_mods, primary_vk) != (binding.modifiers, binding.vk) {
+            return None;
+        }
+        let key = match binding.action.as_str() {
+            "terminal" => 0x0d,
+            // A custom Mod profile has its own legacy navigation defaults.
+            // Never silently substitute chords in that profile.
+            "focus-left" if modifier == 11 => u32::from(b'H'),
+            "focus-down" if modifier == 11 => u32::from(b'J'),
+            "focus-up" if modifier == 11 => u32::from(b'K'),
+            "focus-right" if modifier == 11 => u32::from(b'L'),
+            action if modifier == 11 && action.starts_with("workspace-") => {
+                let n: u32 = action.strip_prefix("workspace-")?.parse().ok()?;
+                if !(1..=9).contains(&n) { return None; }
+                u32::from(b'0') + n
+            }
+            _ => return None,
+        };
+        if (modifier, key) == (primary_mods, primary_vk) { return None; }
+        Some(Binding {action: binding.action.clone(), modifiers: modifier, vk: key})
+    }
+
     pub fn bindings(&self) -> Result<Vec<Binding>, ConfigError> {
         let modifier = parse_modifiers(&self.hotkeys.modifier)
             .map_err(|e| ConfigError(format!("hotkeys.mod: {e}")))?;
@@ -602,3 +636,6 @@ fn vk(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests;
 
+
+mod settings_editor;
+pub use settings_editor::{DesktopSettings, SettingsEditor};

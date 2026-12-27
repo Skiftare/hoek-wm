@@ -96,12 +96,12 @@ impl Manager {
         let max=self.created_workspaces.entry(monitor).or_default().extend(n);
         for number in 1..=max{self.layout((monitor,number));}
     }
-    pub fn status(&self)->(Id,usize){
+    pub fn status(&self)->(Id,u32,usize){
         let desk=(self.monitor,self.active(self.monitor));
         let fg=os::fg();
-        let focused=self.managed.get(&fg).filter(|w|w.claimed && w.in_layout && !w.floating && !w.parked && w.desk==desk && self.journal.owns(fg)==Some(true)).map_or(0,|_|fg);
+        let focused=self.managed.get(&fg).filter(|w|w.claimed && w.in_layout && !w.floating && !w.parked && w.desk==desk && self.journal.owns(fg)==Some(true)).map_or((0,0),|w|(fg,w.pid));
         let count=self.managed.values().filter(|w|w.claimed && w.in_layout && !w.floating && w.desk==desk).count();
-        (focused,count)
+        (focused.0,focused.1,count)
     }
     fn detach(&mut self, id: Id) {
         if let Some(w) = self.managed.get_mut(&id) {

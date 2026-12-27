@@ -9,13 +9,14 @@ use std::sync::mpsc;
 use windows_sys::Win32::{
     Foundation::*, Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const EDIT: i32 = 101;
 const LIST: i32 = 102;
 const LABEL: i32 = 103;
 const FOOTER: i32 = 104;
+const CLOSE: i32 = 105;
 const READY: u32 = WM_APP + 1;
 const UPDATED: u32 = WM_APP + 2;
 const OPEN: u32 = WM_APP + 3;
@@ -64,6 +65,11 @@ fn local_path(path: &Path) -> bool {
     path.is_absolute() && unsafe { GetDriveTypeW([letter as u16, 58, 92, 0].as_ptr()) == 3 }
 }
 
+fn ordinary_ancestors(path: &Path) -> bool {
+    path.ancestors().filter(|p| !p.as_os_str().is_empty()).all(|p|
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & REPARSE == 0))
+}
+
 fn scan() -> Result<Vec<Entry>, String> {
     let _apt = Apartment::enter()?;
     let mut entries = Vec::new();
@@ -71,7 +77,7 @@ fn scan() -> Result<Vec<Entry>, String> {
     let mut read_roots = 0usize;
     for id in [FOLDERID_Programs, FOLDERID_CommonPrograms] {
         let Some(root) = (unsafe { folder(&id) }) else { continue };
-        if !local_path(&root) { continue; }
+        if !local_path(&root) || !ordinary_ancestors(&root) { continue; }
         let mut stack = vec![(root.clone(), 0)];
         while let Some((dir, depth)) = stack.pop() {
             if budget == 0 { break; }
@@ -102,10 +108,80 @@ fn scan() -> Result<Vec<Entry>, String> {
 
 fn color(v: Rgb) -> u32 { v.r as u32 | (v.g as u32) << 8 | (v.b as u32) << 16 }
 
-struct Theme {
-    bg: u32, fg: u32, accent: u32, muted: u32, brush: HBRUSH,
+fn blend(a: u32, b: u32) -> u32 {
+    let channel = |shift: u32| (((a >> shift) & 255u32) * 3 + ((b >> shift) & 255u32)) / 4;
+    channel(0) | (channel(8) << 8) | (channel(16) << 16)
 }
-impl Drop for Theme { fn drop(&mut self) { unsafe { DeleteObject(self.brush); } } }
+
+struct Theme {
+    bg: u32, fg: u32, accent: u32, muted: u32,
+    brush: HBRUSH, accent_brush: HBRUSH, selection_brush: HBRUSH,
+}
+impl Drop for Theme {
+    fn drop(&mut self) {
+        unsafe {
+            for brush in [self.brush, self.accent_brush, self.selection_brush] {
+                if !brush.is_null() { DeleteObject(brush); }
+            }
+        }
+    }
+}
+
+// SPI_GETHIGHCONTRAST/HCF_HIGHCONTRASTON (documented Win32 ABI). Read on
+// demand so an accessibility setting change while the launcher is open is honored.
+#[repr(C)]
+struct HighContrast { size: u32, flags: u32, scheme: *mut u16 }
+unsafe fn high_contrast() -> bool {
+    let mut hc = HighContrast { size: std::mem::size_of::<HighContrast>() as u32, flags: 0, scheme: null_mut() };
+    SystemParametersInfoW(0x0042, hc.size, (&mut hc as *mut HighContrast).cast(), 0) != 0
+        && hc.flags & 1 != 0
+}
+
+/// Owner-draw only the presentation. LBS_HASSTRINGS leaves native list items,
+/// text names, focus, selection, and keyboard navigation exposed to MSAA/UIA.
+unsafe fn draw_item(d: &DRAWITEMSTRUCT, c: &Theme) {
+    let dc = d.hDC;
+    let saved = SaveDC(dc);
+    if saved == 0 { return; }
+    let selected = d.itemState & ODS_SELECTED != 0;
+    let hc = high_contrast();
+    let bg = if hc {
+        GetSysColorBrush(if selected { COLOR_HIGHLIGHT } else { COLOR_WINDOW })
+    } else if selected { c.selection_brush } else { c.brush };
+    let fg = if hc {
+        GetSysColor(if selected { COLOR_HIGHLIGHTTEXT } else { COLOR_WINDOWTEXT })
+    } else { c.fg };
+    FillRect(dc, &d.rcItem, bg);
+    if d.itemID != u32::MAX {
+        let dpi = GetDpiForWindow(d.hwndItem).max(96);
+        let mut r = d.rcItem;
+        if selected && !hc {
+            let stripe = RECT { right: (r.left + dip(3, dpi)).min(r.right), ..r };
+            FillRect(dc, &stripe, c.accent_brush);
+        }
+        let len = SendMessageW(d.hwndItem, LB_GETTEXTLEN, d.itemID as usize, 0);
+        if (0..=65535).contains(&len) {
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = SendMessageW(d.hwndItem, LB_GETTEXT, d.itemID as usize, buf.as_mut_ptr() as isize);
+            if got >= 0 {
+                let font = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+                if !font.is_null() { SelectObject(dc, font); }
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, fg);
+                r.left += dip(12, dpi);
+                r.right -= dip(8, dpi);
+                if r.left < r.right {
+                    DrawTextW(dc, buf.as_mut_ptr(), got as i32, &mut r,
+                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+            }
+        }
+    }
+    if d.itemState & ODS_FOCUS != 0 {
+        DrawFocusRect(dc, &d.rcItem);
+    }
+    RestoreDC(dc, saved);
+}
 
 fn dip(n: i32, dpi: u32) -> i32 { ((n as i64 * dpi as i64 + 48) / 96) as i32 }
 
@@ -118,14 +194,20 @@ unsafe fn layout(hwnd: HWND) {
     let line = dip(24, dpi);
     let edit_h = dip(32, dpi);
     let y = gap + line + edit_h + dip(10,dpi);
-    let footer_y = (r.bottom - line - gap).max(y);
+    let footer_h = dip(40,dpi);
+    let footer_y = (r.bottom - footer_h - gap).max(y);
     let slots = [
         (LABEL, gap, line), (EDIT, gap + line, edit_h),
-        (LIST, y, (footer_y - y - dip(8,dpi)).max(1)), (FOOTER, footer_y,line),
+        (LIST, y, (footer_y - y - dip(8,dpi)).max(1)), (FOOTER, footer_y,footer_h),
     ];
     for (id, y, h) in slots {
         let control = GetDlgItem(hwnd,id);
-        if !control.is_null() { MoveWindow(control,gap,y,width,h,1); }
+        if !control.is_null() { MoveWindow(control,gap,y,if id == LABEL { (width-dip(72,dpi)).max(1) } else { width },h,1); }
+    }
+    let close = GetDlgItem(hwnd,CLOSE);
+    if !close.is_null() {
+        let w = dip(66,dpi).min(width);
+        MoveWindow(close,gap+width-w,gap,w,line,1);
     }
 }
 
@@ -141,20 +223,49 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             let id = (w & 0xffff) as i32;
             let event = (w >> 16) as u16;
             if id == EDIT && event == EN_CHANGE as u16 { PostMessageW(hwnd,UPDATED,0,0); }
-            if id == LIST && event == LBN_DBLCLK as u16 { PostMessageW(hwnd,OPEN,0,0); }
+            if id == LIST && event == LBN_DBLCLK as u16 {
+                let child=l as HWND;
+                let row=SendMessageW(child,LB_GETCURSEL,0,0);
+                if row>=0 {
+                    let entry=SendMessageW(child,LB_GETITEMDATA,row as usize,0);
+                    if entry>=0 { PostMessageW(hwnd,OPEN,row as usize,entry); }
+                }
+            }
+            if id == CLOSE && event == BN_CLICKED as u16 { PostMessageW(hwnd,WM_CLOSE,0,0); }
             return 0;
+        }
+        WM_MEASUREITEM if w as i32 == LIST => {
+            let measure = &mut *(l as *mut MEASUREITEMSTRUCT);
+            measure.itemHeight = dip(32, GetDpiForWindow(hwnd).max(96)) as u32;
+            return 1;
+        }
+        WM_DRAWITEM if w as i32 == LIST && !theme.is_null() => {
+            draw_item(&*(l as *const DRAWITEMSTRUCT), &*theme);
+            return 1;
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            InvalidateRect(hwnd,null(),1);
+            for id in [LABEL,EDIT,LIST,FOOTER,CLOSE] {
+                let child = GetDlgItem(hwnd,id);
+                if !child.is_null() { InvalidateRect(child,null(),1); }
+            }
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX if !theme.is_null() => {
             let hdc = w as HDC;
             let c = &*theme;
             let id = GetDlgCtrlID(l as HWND);
+            if high_contrast() {
+                SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+                SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+                return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+            }
             SetTextColor(hdc, if id == LABEL { c.accent } else if id == FOOTER { c.muted } else { c.fg });
             SetBkColor(hdc, c.bg);
             return c.brush as LRESULT;
         }
         WM_ERASEBKGND if !theme.is_null() => {
             let mut r: RECT = std::mem::zeroed(); GetClientRect(hwnd,&mut r);
-            FillRect(w as HDC,&r,(*theme).brush); return 1;
+            FillRect(w as HDC,&r,if high_contrast() { GetSysColorBrush(COLOR_WINDOW) } else { (*theme).brush }); return 1;
         }
         WM_SIZE => { layout(hwnd); return 0; }
         WM_DPICHANGED => {
@@ -182,16 +293,41 @@ unsafe fn text(h: HWND) -> String {
     String::from_utf16_lossy(&v[..len.max(0) as usize])
 }
 
-unsafe fn refresh(list: HWND, items: &[Entry], shown: &[usize]) {
+unsafe fn refresh(list: HWND, items: &[Entry], results: Vec<usize>) -> Vec<usize> {
     SendMessageW(list,WM_SETREDRAW,0,0);
     SendMessageW(list,LB_RESETCONTENT,0,0);
-    for &i in shown {
+    let mut displayed = Vec::new();
+    for i in results {
         let name = wide(&items[i].label);
-        SendMessageW(list,LB_ADDSTRING,0,name.as_ptr() as isize);
+        let row = SendMessageW(list,LB_ADDSTRING,0,name.as_ptr() as isize);
+        if row != displayed.len() as isize || SendMessageW(list,LB_SETITEMDATA,row as usize,i as isize)<0 {
+            // LB_ERR/LB_ERRSPACE or any unexpected order must never leave the
+            // displayed row mapped to a different launch target.
+            SendMessageW(list,LB_RESETCONTENT,0,0);
+            displayed.clear();
+            break;
+        }
+        displayed.push(i);
     }
-    if !shown.is_empty() { SendMessageW(list,LB_SETCURSEL,0,0); }
+    if !displayed.is_empty() { SendMessageW(list,LB_SETCURSEL,0,0); }
     SendMessageW(list,WM_SETREDRAW,1,0);
     InvalidateRect(list,null(),1);
+    displayed
+}
+
+unsafe fn update_results(list: HWND, footer: HWND, entries: &[Entry], query: &str, limit: usize) -> Vec<usize> {
+    let results=filter(entries,query,limit);
+    let count=results.len();
+    let displayed=refresh(list,entries,results);
+    let status=if count!=0 && displayed.is_empty() {
+        "Could not render shortcuts. Escape to close.".to_owned()
+    } else if displayed.is_empty() {
+        "No matches. Try an app name or initials (e.g. vsc).".to_owned()
+    } else {
+        format!("{} results   ·   ↑ ↓ select   ·   Enter open   ·   Esc close",displayed.len())
+    };
+    SetWindowTextW(footer,wide(status).as_ptr());
+    displayed
 }
 
 fn config_arg() -> Result<Option<PathBuf>,String> {
@@ -220,6 +356,10 @@ unsafe fn scale_font(hwnd: HWND, controls: &[HWND]) -> Font {
     } else { null_mut() };
     let borrowed = if font.is_null() { GetStockObject(DEFAULT_GUI_FONT) } else { font };
     for &child in controls { SendMessageW(child,WM_SETFONT,borrowed as WPARAM,1); }
+    let list=GetDlgItem(hwnd,LIST);
+    if !list.is_null() {
+        SendMessageW(list,LB_SETITEMHEIGHT,0,dip(32, GetDpiForWindow(hwnd).max(96)) as isize);
+    }
     Font(font)
 }
 
@@ -278,8 +418,10 @@ pub fn run() -> Result<(),String> {
         };
         let a = cfg.appearance;
         let theme = Theme { bg: color(a.background), fg: color(a.foreground),
-            muted: color(a.muted), accent: color(a.accent), brush: CreateSolidBrush(color(a.background)) };
-        if theme.brush.is_null() { return Err("Cannot allocate the window background".into()); }
+            muted: color(a.muted), accent: color(a.accent), brush: CreateSolidBrush(color(a.background)),
+            accent_brush: CreateSolidBrush(color(a.accent)),
+            selection_brush: CreateSolidBrush(blend(color(a.background),color(a.accent))) };
+        if theme.brush.is_null() || theme.accent_brush.is_null() || theme.selection_brush.is_null() { return Err("Cannot allocate the window background".into()); }
         let instance = GetModuleHandleW(null());
         let wc = WNDCLASSW { lpfnWndProc: Some(wnd), hInstance: instance,
             lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(),IDC_ARROW), ..std::mem::zeroed() };
@@ -311,11 +453,12 @@ pub fn run() -> Result<(),String> {
         // DWMWA_WINDOW_CORNER_PREFERENCE: on Windows 10 the unsupported attribute is ignored.
         let corner: i32 = if a.radius_px == 0 { 1 } else if a.radius_px <= 4 { 3 } else { 2 };
         DwmSetWindowAttribute(h,33,(&corner as *const i32).cast(),4);
-        let label = control(h,"STATIC","Hoek   /   Applications",LABEL,0)?;
+        let label = control(h,"STATIC","Search applications",LABEL,0)?;
         let edit = control(h,"EDIT","",EDIT,WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32)?;
-        let list = control(h,"LISTBOX","Applications",LIST,WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32)?;
+        let list = control(h,"LISTBOX","Applications",LIST,WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32)?;
         let footer = control(h,"STATIC","Reading Start Menu…",FOOTER,0)?;
-        let controls = [label,edit,list,footer];
+        let close = control(h,"BUTTON","Close",CLOSE,WS_TABSTOP | BS_PUSHBUTTON as u32)?;
+        let controls = [label,edit,list,footer,close];
         _font = scale_font(h,&controls);
         SendMessageW(edit,0x00c5,256,0); // EM_SETLIMITTEXT; guaranteed NUL-terminated buffer on read.
         SendMessageW(edit,0x1501,0,wide("Search applications").as_ptr() as isize); // EM_SETCUEBANNER
@@ -349,6 +492,11 @@ pub fn run() -> Result<(),String> {
             }
             if key == VK_ESCAPE { DestroyWindow(h); continue; }
             if msg.hwnd == edit && (key == VK_UP || key == VK_DOWN) {
+                let query=text(edit);
+                if index_ready && displayed_query!=query {
+                    displayed_query=query;
+                    shown=update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);
+                }
                 if !shown.is_empty() {
                     let current = SendMessageW(list,LB_GETCURSEL,0,0);
                     let dir = if key == VK_UP { -1 } else { 1 };
@@ -358,18 +506,30 @@ pub fn run() -> Result<(),String> {
                 continue;
             }
             if key == VK_TAB {
-                SetFocus(if GetFocus() == edit { list } else { edit }); continue;
+                let order=[edit,list,close];
+                let idx=order.iter().position(|&ctrl|ctrl==GetFocus()).unwrap_or(0);
+                let backwards=GetKeyState(VK_SHIFT as i32)<0;
+                SetFocus(order[if backwards {(idx+2)%3} else {(idx+1)%3}]); continue;
             }
-            if (msg.hwnd == h && msg.message == OPEN) || key == VK_RETURN {
+            if key == VK_RETURN && GetFocus()==close { DestroyWindow(h); continue; }
+            if (msg.hwnd == h && msg.message == OPEN) || (key == VK_RETURN && (msg.hwnd == edit || msg.hwnd == list)) {
                 let query = text(edit);
                 if index_ready && displayed_query != query {
                     displayed_query = query;
-                    shown = filter(&entries,&displayed_query,cfg.launcher.max_results);
-                    refresh(list,&entries,&shown);
+                    shown = update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);
+                    if msg.message == OPEN || msg.hwnd == list { continue; }
                 }
-                let sel = SendMessageW(list,LB_GETCURSEL,0,0);
+                let sel = if msg.message == OPEN { msg.wParam as isize } else { SendMessageW(list,LB_GETCURSEL,0,0) };
                 if let Some(&i) = shown.get(sel as usize) {
+                    if msg.message == OPEN && msg.lParam != i as isize { continue; }
                     let entry: &Entry = &entries[i];
+                    // Reject paths that vanished or acquired a junction after
+                    // indexing. Do not follow a moved/replaced directory tree.
+                    if !local_path(&entry.path) || !ordinary_ancestors(&entry.path)
+                        || !entry.path.is_file() || !entry.path.extension().is_some_and(|s|s.eq_ignore_ascii_case("lnk")) {
+                        SetWindowTextW(footer,wide("Shortcut has changed. Reopen Hoek to rescan.").as_ptr());
+                        continue;
+                    }
                     let target = wide(&entry.path);
                     // No command, user argument, shell interpolation or automatic launch.
                     let rc = ShellExecuteW(h,wide("open").as_ptr(),target.as_ptr(),null(),null(),SW_SHOWNORMAL) as isize;
@@ -388,12 +548,11 @@ pub fn run() -> Result<(),String> {
                     }
                 }
                 if index_ready {
-                    displayed_query = text(edit);
-                    shown = filter(&entries,&displayed_query,cfg.launcher.max_results);
-                    refresh(list,&entries,&shown);
-                    let status = if shown.is_empty() { "No matching shortcuts.   Esc to close".to_string() }
-                        else { format!("{} shown   ·   ↑ ↓ select   ·   Enter open   ·   Esc close",shown.len()) };
-                    SetWindowTextW(footer,wide(status).as_ptr());
+                    let query=text(edit);
+                    if msg.message==READY || displayed_query!=query {
+                        displayed_query=query;
+                        shown=update_results(list,footer,&entries,&displayed_query,cfg.launcher.max_results);
+                    }
                 }
                 continue;
             }

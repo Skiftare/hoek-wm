@@ -253,40 +253,103 @@ fn download_install(http:&Http,m:&Manifest,url:Url)->Result<()>{
 #[cfg(not(windows))]
 fn download_install(_: &Http,_:&Manifest,_:Url)->Result<()>{Err("Installation requires Windows".into())}
 fn default_config()->Option<PathBuf>{env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p|p.join("Hoek").join("update.conf"))}
-fn load_config(path:&Path)->Result<Config>{
-    let f=fs::File::open(path).map_err(|_|"No trusted update configuration; updater disabled")?;
-    let data=read_limited(f,MAX_MANIFEST)?;Config::parse(std::str::from_utf8(&data).map_err(|_|"Invalid config encoding")?)
+enum ConfigError{ Missing, Invalid(String) }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum TrustStatus{ Configured,NotConfigured,Invalid }
+impl TrustStatus{
+    fn token(self)->&'static str{match self{Self::Configured=>"configured",Self::NotConfigured=>"not-configured",Self::Invalid=>"invalid-config"}}
+    fn code(self)->i32{match self{Self::Configured=>0,Self::NotConfigured=>2,Self::Invalid=>3}}
 }
-fn run()->Result<bool>{
+fn config_io_error(error:io::Error)->ConfigError{
+    if error.kind()==io::ErrorKind::NotFound{ConfigError::Missing}
+    else{ConfigError::Invalid("Cannot read trusted local update configuration".into())}
+}
+/// Trust configuration is a local file, not a URL, mounted remote drive,
+/// device, or reparse path. This preflight also makes trust-status an offline
+/// operation on Windows, even if --config is explicitly supplied.
+#[cfg(windows)]
+fn checked_config_path(path:&Path)->std::result::Result<PathBuf,ConfigError>{
+    use std::{os::windows::fs::MetadataExt,path::{Component,Prefix}};
+    #[link(name="kernel32")]
+    extern "system" {fn GetDriveTypeW(root:*const u16)->u32;}
+    let path=std::path::absolute(path).map_err(config_io_error)?;
+    let mut parts=path.components();
+    let letter=match parts.next(){
+        Some(Component::Prefix(p))=>match p.kind(){Prefix::Disk(c)|Prefix::VerbatimDisk(c)=>c,_=>return Err(ConfigError::Invalid("Update configuration must be on a local fixed drive".into()))},
+        _=>return Err(ConfigError::Invalid("Update configuration must be on a local fixed drive".into())),
+    };
+    if parts.next()!=Some(Component::RootDir) || parts.any(|p|matches!(p,Component::ParentDir)) || unsafe{GetDriveTypeW([letter as u16,58,92,0].as_ptr())}!=3{
+        return Err(ConfigError::Invalid("Update configuration must be on a local fixed drive".into()));
+    }
+    let parents=path.ancestors().collect::<Vec<_>>();
+    for step in parents.into_iter().rev(){
+        let meta=fs::symlink_metadata(step).map_err(config_io_error)?;
+        if meta.file_attributes()&0x400!=0 || (step==path && !meta.is_file()) {
+            return Err(ConfigError::Invalid("Update configuration must be an ordinary local file".into()));
+        }
+    }
+    Ok(path)
+}
+#[cfg(not(windows))]
+fn checked_config_path(path:&Path)->std::result::Result<PathBuf,ConfigError>{Ok(path.to_owned())}
+fn read_config(path:&Path)->std::result::Result<Config,ConfigError>{
+    let path=checked_config_path(path)?;
+    let f=fs::File::open(path).map_err(config_io_error)?;
+    if !f.metadata().map_err(config_io_error)?.is_file(){return Err(ConfigError::Invalid("Update configuration is not an ordinary file".into()));}
+    let data=read_limited(f,MAX_MANIFEST).map_err(ConfigError::Invalid)?;
+    let text=std::str::from_utf8(&data).map_err(|_|ConfigError::Invalid("Invalid config encoding".into()))?;
+    Config::parse(text).map_err(ConfigError::Invalid)
+}
+fn load_config(path:&Path)->Result<Config>{
+    read_config(path).map_err(|e|match e{
+        ConfigError::Missing=>"No trusted update configuration; updater disabled".into(),
+        ConfigError::Invalid(message)=>message,
+    })
+}
+/// Read/parse only. Do not initialize Http, resolve a credential, fetch a
+/// release, or infer that any actual update is available.
+fn trust_status(path:Option<&Path>)->TrustStatus{
+    match path.map(read_config){
+        None|Some(Err(ConfigError::Missing))=>TrustStatus::NotConfigured,
+        Some(Ok(_))=>TrustStatus::Configured,
+        Some(Err(ConfigError::Invalid(_)))=>TrustStatus::Invalid,
+    }
+}
+fn run()->Result<(i32,bool)>{
     let(mut config,mut mode,mut yes)=(default_config(),None,false);
     let mut args=env::args_os().skip(1);
     while let Some(arg)=args.next(){
         match arg.to_str(){
             Some("--config")=>config=Some(PathBuf::from(args.next().ok_or("Missing config path")?)),
             Some("--yes")if !yes=>yes=true,
-            Some("check")|Some("install")if mode.is_none()=>mode=arg.into_string().ok(),
-            Some("--help")|Some("-h")=>{println!("hoek-update [--config FILE] check | install [--yes]");return Ok(false);}
-            _=>return Err("Usage: hoek-update [--config FILE] check | install [--yes]".into())
+            Some("check")|Some("install")|Some("trust-status")if mode.is_none()=>mode=arg.into_string().ok(),
+            Some("--help")|Some("-h")=>{println!("hoek-update [--config FILE] trust-status | check | install [--yes]");return Ok((0,false));}
+            _=>return Err("Usage: hoek-update [--config FILE] trust-status | check | install [--yes]".into())
         }
     }
     if yes&&mode.as_deref()!=Some("install"){return Err("--yes requires explicit install command".into());}
     let mode=mode.as_deref().unwrap_or("install");
+    if mode=="trust-status"{
+        let status=trust_status(config.as_deref());
+        println!("{}",status.token());
+        return Ok((status.code(),false));
+    }
     let config=load_config(&config.ok_or("Missing LOCALAPPDATA; provide a trusted config path")?)?;
     let current=Version::parse(env!("CARGO_PKG_VERSION"))?;
     let(http,m,url)=candidate(&config)?;
-    if !m.newer_than(current)?{println!("Hoek {current} is up to date (signed release).");return Ok(false);}
+    if !m.newer_than(current)?{println!("Hoek {current} is up to date (signed release).");return Ok((0,false));}
     println!("Signed Hoek update {current} -> {} ({} bytes).",m.version,m.size);
-    if mode=="check"{return Ok(false);}
+    if mode=="check"{return Ok((0,false));}
     if !yes{
         print!("Install this signed release? [y/N] ");io::stdout().flush().map_err(|_|"Cannot prompt")?;
         let mut answer=String::new();io::stdin().read_line(&mut answer).map_err(|_|"Cannot read confirmation")?;
-        if !matches!(answer.trim(),"y"|"Y"|"yes"|"YES"){println!("Cancelled.");return Ok(false);}
+        if !matches!(answer.trim(),"y"|"Y"|"yes"|"YES"){println!("Cancelled.");return Ok((0,false));}
     }
-    download_install(&http,&m,url).map(|_|true)
+    download_install(&http,&m,url).map(|_|(0,true))
 }
 fn main(){
     let interactive=env::args_os().len()==1;
-    let(exit,started)=match run(){Ok(started)=>(0,started),Err(e)=>{eprintln!("Hoek update: {e}");(1,false)}};
+    let(exit,started)=match run(){Ok(result)=>result,Err(e)=>{eprintln!("Hoek update: {e}");(1,false)}};
     if interactive&&!started{
         use std::io::IsTerminal;
         if io::stdin().is_terminal(){println!("Press Enter to close.");let _=io::stdin().read_line(&mut String::new());}
@@ -351,6 +414,31 @@ mod tests{
         assert!(!follow_redirect(true,&api,&other,Some(repo)));
         assert!(!follow_redirect(false,&cdn,&api,Some(repo)));
         assert!(follow_redirect(true,&api,&Http::api_url(repo,"assets/13").unwrap(),Some(repo)));
+    }
+    #[test]fn trust_status_is_offline_and_reports_invalid_or_missing_config(){
+        let dir=env::temp_dir().join(format!("hoek-trust-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(dir.clone());
+        let path=dir.join("update.conf");
+        assert_eq!(trust_status(None),TrustStatus::NotConfigured);
+        assert_eq!(trust_status(Some(&path)),TrustStatus::NotConfigured);
+        assert_eq!(trust_status(Some(&dir)),TrustStatus::Invalid);
+        fs::write(&path,"github_repo=Skiftare/hoek-wm\n").unwrap();
+        assert_eq!(trust_status(Some(&path)),TrustStatus::Invalid);
+        let public=string_hex(&key().verifying_key().to_bytes());
+        // .invalid is deliberately unreachable. Valid local config is enough;
+        // status must not resolve or contact it.
+        fs::write(&path,format!("manifest_url=https://unreachable.invalid/m\nsignature_url=https://unreachable.invalid/s\npublic_key_hex={public}\n")).unwrap();
+        assert_eq!(trust_status(Some(&path)),TrustStatus::Configured);
+        fs::write(&path,format!("github_repo=Skiftare/hoek-wm\npublic_key_hex={}\n", "00".repeat(32))).unwrap();
+        assert_eq!(trust_status(Some(&path)),TrustStatus::Invalid);
+        fs::write(&path,vec![b'a';MAX_MANIFEST as usize+1]).unwrap();
+        assert_eq!(trust_status(Some(&path)),TrustStatus::Invalid);
+        assert_eq!((TrustStatus::Configured.token(),TrustStatus::Configured.code()),("configured",0));
+        assert_eq!((TrustStatus::NotConfigured.token(),TrustStatus::NotConfigured.code()),("not-configured",2));
+        assert_eq!((TrustStatus::Invalid.token(),TrustStatus::Invalid.code()),("invalid-config",3));
     }
     #[test]fn response_cap_and_duplicate_release_asset(){
         assert_eq!(read_limited(BODY,3).unwrap(),BODY);assert!(read_limited(BODY,2).is_err());
