@@ -329,29 +329,28 @@ fn launch(exe:&Path,explicit:Option<&Path>,action:SessionAction)->Result<Child,S
 enum SessionAction{Activate,Deactivate,Recover}
 struct Pending{action:SessionAction,child:Child,since:Instant}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum UpdateAction{Trust,Check,Install}
+enum UpdateAction{Trust,Check}
 struct UpdateResult{action:UpdateAction,success:bool,code:Option<i32>,text:String}
 struct UpdateState{
-    trusted:bool,available:bool,busy:bool,description:String,
+    trusted:bool,busy:bool,description:String,
     sender:mpsc::Sender<UpdateResult>,receiver:mpsc::Receiver<UpdateResult>,
 }
 impl UpdateState{
     fn new()->Self{
         let(sender,receiver)=mpsc::channel();
-        Self{trusted:false,available:false,busy:false,description:"Updates: no trusted release configuration; disabled.".into(),sender,receiver}
+        Self{trusted:false,busy:false,description:"Updates: no trusted release configuration; checks disabled. Installation unavailable.".into(),sender,receiver}
     }
     fn start(&mut self,exe:&Path,action:UpdateAction){
         if self.busy{return;}
         if action==UpdateAction::Trust{
-            self.trusted=false;self.available=false;
+            self.trusted=false;
             // The updater owns the fixed-local path guard and exact parser.
             // Do not separately probe a redirected LOCALAPPDATA path here.
-        } else if !self.trusted || (action==UpdateAction::Install && !self.available){return;}
+        } else if !self.trusted{return;}
         self.busy=true;
         self.description=match action{
             UpdateAction::Trust=>"Validating local update trust (offline)…",
-            UpdateAction::Check=>"Checking signed releases…",
-            UpdateAction::Install=>"Verifying and preparing signed installer…",
+            UpdateAction::Check=>"Checking signed releases… Installation unavailable.",
         }.into();
         let updater=exe.with_file_name("hoek-update.exe");
         let sender=self.sender.clone();
@@ -360,7 +359,6 @@ impl UpdateState{
             command.args(match action{
                 UpdateAction::Trust=>vec!["trust-status"],
                 UpdateAction::Check=>vec!["check"],
-                UpdateAction::Install=>vec!["install","--yes"],
             });
             command.creation_flags(NO_CONSOLE).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let (success,code,text)=match command.output(){
@@ -382,20 +380,19 @@ impl UpdateState{
                 // success marker; older updater builds fail closed.
                 UpdateAction::Trust=>{
                     self.trusted=result.success && result.code==Some(0) && result.text=="configured";
-                    self.description=if self.trusted{"Updates: trusted configuration present; check manually.".into()}
+                    self.description=if self.trusted{"Updates: trusted configuration present; check manually. Installation unavailable.".into()}
                         else { match result.code {
-                            Some(2)=>"Updates: no trusted release configuration; disabled.".into(),
-                            Some(3)=>"Updates: invalid or unreadable trusted configuration; disabled.".into(),
-                            _=>"Updates: trust status unavailable; disabled.".into(),
+                            Some(2)=>"Updates: no trusted release configuration; checks disabled. Installation unavailable.".into(),
+                            Some(3)=>"Updates: invalid or unreadable trusted configuration; checks disabled. Installation unavailable.".into(),
+                            _=>"Updates: trust status unavailable; checks disabled. Installation unavailable.".into(),
                         }};
                 }
                 UpdateAction::Check=>{
-                    self.available=result.success && result.text.starts_with("Signed Hoek update ");
-                    self.description=if result.text.is_empty(){"No update status returned.".into()}else{result.text};
-                }
-                UpdateAction::Install=>{
-                    self.available=false;
-                    self.description=if result.success && result.text.is_empty(){"Installer command completed.".into()}else{result.text};
+                    // Check is read-only. Availability/signature status never
+                    // enables installation in this maintenance-gated build.
+                    self.description=if result.text.is_empty(){
+                        "No update status returned. Installation unavailable.".into()
+                    }else{format!("{}\r\nInstallation unavailable in this build.",result.text)};
                 }
             }
         }
@@ -494,7 +491,8 @@ unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState)
     enable(h,ID_SETTINGS,!update.busy && !pending);
     enable(h,ID_HOTKEYS,!update.busy && !pending);
     enable(h,ID_CHECK,free && update.trusted);
-    enable(h,ID_INSTALL,free && update.trusted && update.available && status==Status::Inactive);
+    // Maintenance coordinator is not integrated; no install action exists.
+    enable(h,ID_INSTALL,false);
     set_text(h,ID_UPDATE_STATUS,&update.description);
 }
 fn read_guide(explicit:Option<&Path>,exe:&Path)->(bool,String){
@@ -547,7 +545,7 @@ pub fn run()->Result<(),String>{
         }
         control(h,ID_UPDATE_STATUS,"STATIC","Updates disabled",0)?;
         control(h,ID_CHECK,"BUTTON","Check signed updates",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
-        control(h,ID_INSTALL,"BUTTON","Install signed update…",WS_TABSTOP|BS_PUSHBUTTON as u32)?;
+        control(h,ID_INSTALL,"BUTTON","Install unavailable",WS_TABSTOP|WS_DISABLED|BS_PUSHBUTTON as u32)?;
         let hotkeys=control(h,ID_GUIDE,"EDIT","",WS_TABSTOP|WS_BORDER|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32)?;
         control(h,ID_HINT,"STATIC","Settings take effect on the next activation. Deactivate restores the native taskbar; use Recover if a session was interrupted.",0)?;
         current_font=font(h);layout(h);
@@ -661,12 +659,6 @@ pub fn run()->Result<(),String>{
                         update.start(&exe,UpdateAction::Trust);
                     }
                     ID_CHECK if pending.is_none()=>update.start(&exe,UpdateAction::Check),
-                    ID_INSTALL if status==Status::Inactive && pending.is_none() && update.available && update.trusted=>{
-                        if MessageBoxW(h,wide("Download and start the latest verified signed Hoek installer?").as_ptr(),
-                            wide("Confirm Hoek update").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)==IDYES{
-                            update.start(&exe,UpdateAction::Install);
-                        }
-                    }
                     _=>{}
                 }}
                 show(h,session_status(&exe),pending.is_some(),valid,&update);

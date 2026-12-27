@@ -1,4 +1,4 @@
-name: Build and test Hoek
+name: Build and test Hoek (source only)
 on:
   push:
     branches-ignore: ['release/**']
@@ -12,16 +12,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable
+      - name: Verify source-only distribution blockers
+        run: python3 scripts/check-source-only.py
       - run: cargo test --workspace --locked
   windows:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable-x86_64-pc-windows-msvc
-      - name: Build, test and package
+      - name: Source validation tests (no installer or native runtime activation)
         shell: pwsh
-        run: ./scripts/package-windows.ps1
-      - name: Smoke-test silent setup and uninstall on clean runner
+        run: |
+          cargo test --workspace --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test failed' }
+      - name: Release-profile source compile check only
         shell: pwsh
-        run: ./scripts/smoke-installer.ps1
-      # Do not publish executable artifacts from routine CI while the security incident is open.
+        run: |
+          cargo check --workspace --all-targets --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'cargo check failed' }
+      # Do not generate packaging artifacts or execute installer smoke tests.
+      # Native lab tests that mutate desktop/package state remain ignored.

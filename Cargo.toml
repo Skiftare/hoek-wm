@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/hoek-core","crates/hoek-config","crates/hoek-wm","crates/hoek-panel","crates/hoek-launcher","crates/hoek-update"]
+members = ["crates/hoek-core","crates/hoek-config","crates/hoek-wm","crates/hoek-panel","crates/hoek-launcher","crates/hoek-update","crates/hoek-maintenance"]
 
 [workspace.package]
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 publish = false
 

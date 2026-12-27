@@ -1,3 +1,5 @@
+# 0.3.0 source-only. Retain the old packaging flow below as design reference.
+throw 'Hoek 0.3.0 source-only: setup, portable packaging and servicing are blocked until the maintenance coordinator and rollback are validated.'
 $ErrorActionPreference = 'Stop'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Windows x64 build required' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path

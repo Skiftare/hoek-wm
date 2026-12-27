@@ -290,6 +290,10 @@ pub fn run() -> Result<(), String> {
     if !cfg.panel.enabled {
         return Ok(());
     }
+    // Fail closed on initialized/unknown maintenance artifacts until the
+    // future session lease adapter is wired. Stop/help/disabled no-op remains
+    // available; neither primary nor multi-host AppBars are created first.
+    hoek_maintenance::check_activation()?;
     unsafe {
         // Keep a non-owning named mutex handle alive to prevent duplicate reservations.
         let handle = CreateMutexW(

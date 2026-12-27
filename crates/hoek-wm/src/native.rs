@@ -470,6 +470,9 @@ fn close_component(class: &str, expected: &[&str], msg: u32, timeout: u32) -> Re
 /// modules enforce their own file locks too. Each independent recovery is
 /// attempted even if another fails.
 fn recover_inactive()->Result<(),String>{
+    // Normal shutdown may restore its own state; this separate emergency
+    // path must not act against a live or unverified maintenance reservation.
+    hoek_maintenance::check_recovery()?;
     unsafe{
         let lock=CreateMutexW(null(),0,os::wide("Local\\Hoek.WindowManager.v1").as_ptr());
         let err=GetLastError();
@@ -514,6 +517,8 @@ fn recover_inactive()->Result<(),String>{
 /// process is gone and the panel has removed its AppBar. No window/wallpaper
 /// recovery or process shutdown happens from this automatic path.
 fn recover_taskbar_if_orphan()->Result<(),String>{
+    // The automatic panel guardian is not an installer/recovery authority.
+    hoek_maintenance::check_recovery()?;
     unsafe{
         let lock=CreateMutexW(null(),0,os::wide("Local\\Hoek.WindowManager.v1").as_ptr());
         let err=GetLastError();
@@ -673,6 +678,11 @@ pub fn run(with_panel: bool) -> Result<(), String> {
             return Err(format!("unknown argument: {}", a.to_string_lossy()));
         }
     }
+    // Read-only legacy preflight: before even probing/registering hotkeys,
+    // creating the controller, or claiming any native window/shell state.
+    // It is NOT a lifetime reservation; servicing remains unavailable until
+    // the actual account-wide transaction coordinator is integrated.
+    hoek_maintenance::check_activation()?;
     let cfg = hoek_config::load(path.as_deref()).map_err(|e| e.to_string())?;
     let bindings = cfg.bindings().map_err(|e| e.to_string())?;
     if probing {

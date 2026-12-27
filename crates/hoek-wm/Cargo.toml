@@ -9,6 +9,7 @@ default-run = "hoek-wm"
 hoek-core = { path = "../hoek-core" }
 
 [target.'cfg(windows)'.dependencies]
+hoek-maintenance = { path = "../hoek-maintenance" }
 hoek-core = { path = "../hoek-core" }
 hoek-config = { path = "../hoek-config" }
 windows-sys = { version = "0.59", features = [

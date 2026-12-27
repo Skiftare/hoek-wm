@@ -2,8 +2,9 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::{blocking::{Client,Response},header::{HeaderValue, ACCEPT, AUTHORIZATION, LOCATION},redirect::Policy, Url};
 use serde::Deserialize;
+#[cfg(test)]
 use sha2::{Digest,Sha256};
-use std::{collections::BTreeMap,env,fs,io::{self,Read,Write},path::{Path,PathBuf},time::Duration};
+use std::{collections::BTreeMap,env,fs,io::{self,Read},path::{Path,PathBuf},time::Duration};
 
 const MAX_INSTALLER:u64=512*1024*1024;
 const MAX_MANIFEST:u64=8*1024;
@@ -202,7 +203,10 @@ fn candidate(config:&Config)->Result<(Http,Manifest,Url)>{
         }
     }
 }
-fn verify_installer(mut input:impl Read,mut output:impl Write,m:&Manifest)->Result<()>{
+/// Retain pure hash/size regression coverage. Installer staging/application
+/// is intentionally absent until the maintenance coordinator is integrated.
+#[cfg(test)]
+fn verify_installer(mut input:impl Read,mut output:impl io::Write,m:&Manifest)->Result<()>{
     let mut hash=Sha256::new();let mut total=0u64;let mut buffer=[0;64*1024];
     loop{
         let n=input.read(&mut buffer).map_err(|_|"Installer download interrupted")?;
@@ -216,42 +220,6 @@ fn verify_installer(mut input:impl Read,mut output:impl Write,m:&Manifest)->Resu
     if actual!=m.digest{return Err("Installer SHA-256 verification failed".into());}
     output.flush().map_err(|_|"Cannot flush verified installer")?;Ok(())
 }
-#[cfg(windows)]
-fn download_install(http:&Http,m:&Manifest,url:Url)->Result<()>{
-    let temp=tempfile::Builder::new().prefix("hoek-update-").tempdir().map_err(|_|"Cannot create temporary update directory")?;
-    use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
-    // Deny deletion/rename of staging directory through process creation; open
-    // without following a reparse point, and reject reparse points outright.
-    const OPEN_REPARSE_POINT:u32=0x00200000;
-    const BACKUP_SEMANTICS:u32=0x02000000;
-    const REPARSE_POINT:u32=0x400;
-    const SHARE_READ:u32=1;
-    const SHARE_WRITE:u32=2;
-    let dir_guard=fs::OpenOptions::new().read(true).share_mode(SHARE_READ|SHARE_WRITE)
-        .custom_flags(OPEN_REPARSE_POINT|BACKUP_SEMANTICS).open(temp.path())
-        .map_err(|_|"Cannot lock temporary staging directory")?;
-    let dm=dir_guard.metadata().map_err(|_|"Cannot inspect staging directory")?;
-    if !dm.is_dir()||dm.file_attributes()&REPARSE_POINT!=0{return Err("Unsafe staging directory".into());}
-    let path=temp.path().join("Hoek-Setup.exe");
-    let file=fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&path).map_err(|_|"Cannot stage installer")?;
-    verify_installer(http.get(url,"application/octet-stream",m.size)?,&file,m)?;
-    file.sync_all().map_err(|_|"Cannot sync installer")?;
-    drop(file);
-    // Reopen read-only, denying concurrent write/delete handles. Rehash that
-    // exact locked file (including size) to cover the transition above.
-    let locked=fs::OpenOptions::new().read(true).share_mode(SHARE_READ).custom_flags(OPEN_REPARSE_POINT)
-        .open(&path).map_err(|_|"Cannot lock verified installer")?;
-    let fm=locked.metadata().map_err(|_|"Cannot inspect verified installer")?;
-    if !fm.is_file()||fm.file_attributes()&REPARSE_POINT!=0{return Err("Unsafe staged installer".into());}
-    verify_installer(&locked,io::sink(),m)?;
-    std::process::Command::new(&path).current_dir(temp.path()).env_remove(TOKEN_ENV).spawn().map_err(|_|"Cannot start verified installer")?;
-    drop(locked);
-    drop(dir_guard);
-    let _kept_dir=temp.keep();
-    println!("Verified installer started. Follow its setup prompts.");Ok(())
-}
-#[cfg(not(windows))]
-fn download_install(_: &Http,_:&Manifest,_:Url)->Result<()>{Err("Installation requires Windows".into())}
 fn default_config()->Option<PathBuf>{env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p|p.join("Hoek").join("update.conf"))}
 enum ConfigError{ Missing, Invalid(String) }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -315,6 +283,21 @@ fn trust_status(path:Option<&Path>)->TrustStatus{
         Some(Err(ConfigError::Invalid(_)))=>TrustStatus::Invalid,
     }
 }
+const INSTALL_DISABLED:&str="Maintenance coordinator not integrated; update launch unavailable. Use check for signed release information.";
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum ReadOnlyMode{TrustStatus,Check}
+/// Decide before local config access, HTTP initialization, credential lookup
+/// or release/installer download. No CLI flag bypasses this gate. Default
+/// no-args and explicit install are both disabled, even with --yes.
+fn read_only_mode(mode:Option<&str>,yes:bool)->Result<ReadOnlyMode>{
+    if yes&&mode!=Some("install"){return Err("--yes requires explicit install command".into());}
+    match mode{
+        None|Some("install")=>Err(INSTALL_DISABLED.into()),
+        Some("trust-status")=>Ok(ReadOnlyMode::TrustStatus),
+        Some("check")=>Ok(ReadOnlyMode::Check),
+        _=>Err("Unknown update mode".into()),
+    }
+}
 fn run()->Result<(i32,bool)>{
     let(mut config,mut mode,mut yes)=(default_config(),None,false);
     let mut args=env::args_os().skip(1);
@@ -323,29 +306,24 @@ fn run()->Result<(i32,bool)>{
             Some("--config")=>config=Some(PathBuf::from(args.next().ok_or("Missing config path")?)),
             Some("--yes")if !yes=>yes=true,
             Some("check")|Some("install")|Some("trust-status")if mode.is_none()=>mode=arg.into_string().ok(),
-            Some("--help")|Some("-h")=>{println!("hoek-update [--config FILE] trust-status | check | install [--yes]");return Ok((0,false));}
+            Some("--help")|Some("-h")=>{println!("hoek-update [--config FILE] trust-status | check | install [--yes]\n{INSTALL_DISABLED}");return Ok((0,false));}
             _=>return Err("Usage: hoek-update [--config FILE] trust-status | check | install [--yes]".into())
         }
     }
-    if yes&&mode.as_deref()!=Some("install"){return Err("--yes requires explicit install command".into());}
-    let mode=mode.as_deref().unwrap_or("install");
-    if mode=="trust-status"{
+    let mode=read_only_mode(mode.as_deref(),yes)?;
+    if mode==ReadOnlyMode::TrustStatus{
         let status=trust_status(config.as_deref());
         println!("{}",status.token());
         return Ok((status.code(),false));
     }
     let config=load_config(&config.ok_or("Missing LOCALAPPDATA; provide a trusted config path")?)?;
     let current=Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let(http,m,url)=candidate(&config)?;
+    let(_http,m,_url)=candidate(&config)?;
     if !m.newer_than(current)?{println!("Hoek {current} is up to date (signed release).");return Ok((0,false));}
     println!("Signed Hoek update {current} -> {} ({} bytes).",m.version,m.size);
-    if mode=="check"{return Ok((0,false));}
-    if !yes{
-        print!("Install this signed release? [y/N] ");io::stdout().flush().map_err(|_|"Cannot prompt")?;
-        let mut answer=String::new();io::stdin().read_line(&mut answer).map_err(|_|"Cannot read confirmation")?;
-        if !matches!(answer.trim(),"y"|"Y"|"yes"|"YES"){println!("Cancelled.");return Ok((0,false));}
-    }
-    download_install(&http,&m,url).map(|_|(0,true))
+    // Metadata check only; no payload fetch, prompt, staging or launch path.
+    println!("{INSTALL_DISABLED}");
+    Ok((0,false))
 }
 fn main(){
     let interactive=env::args_os().len()==1;
@@ -356,6 +334,10 @@ fn main(){
     }
     std::process::exit(exit);
 }
+// Future schema-2 parser/verification foundation is test-only until the
+// maintenance coordinator and real package identity integration are validated.
+#[cfg(test)]
+mod manifest_v2;
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -439,6 +421,16 @@ mod tests{
         assert_eq!((TrustStatus::Configured.token(),TrustStatus::Configured.code()),("configured",0));
         assert_eq!((TrustStatus::NotConfigured.token(),TrustStatus::NotConfigured.code()),("not-configured",2));
         assert_eq!((TrustStatus::Invalid.token(),TrustStatus::Invalid.code()),("invalid-config",3));
+    }
+    #[test]fn install_modes_are_fail_closed_before_read_only_dispatch(){
+        assert_eq!(read_only_mode(None,false),Err(INSTALL_DISABLED.into()));
+        assert_eq!(read_only_mode(Some("install"),false),Err(INSTALL_DISABLED.into()));
+        assert_eq!(read_only_mode(Some("install"),true),Err(INSTALL_DISABLED.into()));
+        assert_eq!(read_only_mode(Some("trust-status"),false),Ok(ReadOnlyMode::TrustStatus));
+        assert_eq!(read_only_mode(Some("check"),false),Ok(ReadOnlyMode::Check));
+        assert!(read_only_mode(Some("check"),true).is_err());
+        assert!(read_only_mode(Some("trust-status"),true).is_err());
+        assert!(read_only_mode(None,true).is_err());
     }
     #[test]fn response_cap_and_duplicate_release_asset(){
         assert_eq!(read_limited(BODY,3).unwrap(),BODY);assert!(read_limited(BODY,2).is_err());

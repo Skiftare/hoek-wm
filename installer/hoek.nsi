@@ -1,3 +1,7 @@
+; 0.3.0 source-only: unconditional authoring blocker, no macro/command-line override.
+!error "Hoek 0.3.0 source-only: setup, portable packaging and servicing are blocked until the maintenance coordinator and rollback are validated."
+
+; Prior NSIS authoring retained below as a design reference, not a runnable setup.
 Unicode true
 RequestExecutionLevel user
 !include "MUI2.nsh"

@@ -4,6 +4,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 APPS = ('hoek-wm','hoek-session','hoek-panel','hoek-launcher','hoek-update')
 def main():
+    # Deliberately unconditional on all 0.3.0 source-only paths (including --zip-only).
+    raise SystemExit("Hoek 0.3.0 source-only: setup, portable packaging and servicing are blocked until the maintenance coordinator and rollback are validated.")
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', required=True, type=Path)
     parser.add_argument('--dist', type=Path, default=ROOT/'dist')

@@ -21,6 +21,11 @@ jobs:
       preview: ${{ steps.version.outputs.preview }}
     steps:
       - uses: actions/checkout@v4
+      - name: Refuse distribution while maintenance integration is incomplete
+        shell: bash
+        run: |
+          echo "Hoek 0.3.0 source-only: setup, portable packaging and servicing are blocked until the maintenance coordinator and rollback are validated."
+          exit 1
       - id: version
         name: Validate release ref against workspace
         shell: bash

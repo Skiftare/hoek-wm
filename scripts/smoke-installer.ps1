@@ -1,3 +1,5 @@
+# 0.3.0 source-only. Retain the old fixture below as design reference; do not execute it.
+throw 'Hoek 0.3.0 source-only: setup, portable packaging and servicing are blocked until the maintenance coordinator and rollback are validated.'
 # CI-only disposable runner test. Refuse to touch an existing installation or profile.
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP) { throw 'CI disposable runner required' }
