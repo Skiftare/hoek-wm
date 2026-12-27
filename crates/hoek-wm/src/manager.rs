@@ -48,6 +48,7 @@ pub struct Manager {
     managed: HashMap<Id, Managed>,
     layouts: BTreeMap<Desk, Layout>,
     active: HashMap<Monitor, u8>,
+    terminal: crate::terminal::TerminalLauncher,
     focus: Option<PendingFocus>,
     stopped: bool,
     last_fg: Id,
@@ -61,6 +62,7 @@ impl Manager {
             managed: HashMap::new(),
             layouts: BTreeMap::new(),
             active: HashMap::new(),
+            terminal: Default::default(),
             focus: None,
             stopped: false,
             last_fg: 0,
@@ -504,6 +506,10 @@ impl Manager {
     }
     pub fn action(&mut self, action: &str) {
         let mut desk = (self.monitor, self.active(self.monitor));
+        if action == "terminal" {
+            self.terminal.open(&self.cfg);
+            return;
+        }
         if action == "launcher" {
             if let Ok(exe) = std::env::current_exe() {
                 let mut cmd = Command::new(exe.with_file_name("hoek-launcher.exe"));

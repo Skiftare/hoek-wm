@@ -21,6 +21,14 @@ height_px = 30
 [launcher]
 max_results = 8
 
+[terminal]
+suggest_install = true # At most once/session after native fallback; no install without consent.
+# Leave program omitted to prefer Windows Terminal, then PowerShell, then CMD.
+# A custom executable must be an absolute local-drive .exe path.
+# If it cannot launch, Hoek reports the failure and tries the native fallbacks.
+# program = 'C:\Program Files\My Terminal\terminal.exe'
+# args = ["--new-window"] # Literal arguments, not a shell command string.
+
 [hotkeys]
 mod = "Win+Ctrl+Alt" # Alias used wherever a binding contains Mod.
                      # Older Ctrl+Alt profile can conflict with AltGr and editor shortcuts.
@@ -42,6 +50,7 @@ grow = "Mod+Period"
 shrink = "Mod+Comma"
 toggle-float = "Mod+F"
 launcher = "Mod+Space"
+terminal = "Win+Enter" # Independent of Mod; use "Mod+Enter" if Windows reserves Win+Enter.
 quit = "Mod+Q"      # Required safe exit.
 workspace-1 = "Mod+1"           # 1..9 select workspace
 send-to-workspace-1 = "Mod+F1" # F1..F9 send focused window

@@ -450,6 +450,9 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                 ));
             }
             eprintln!("hoek-wm: hotkey '{}' unavailable: {why}", b.action);
+            if b.action == "terminal" {
+                crate::terminal::registration_failed(&why.to_string());
+            }
         } else {
             control.keys.push(id);
             keys.insert(id, b.action.clone());

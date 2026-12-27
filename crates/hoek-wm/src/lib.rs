@@ -10,6 +10,8 @@ mod platform;
 #[cfg(any(windows, test))]
 mod restore;
 #[cfg(any(windows, test))]
+mod terminal;
+#[cfg(any(windows, test))]
 mod viewport;
 #[cfg(windows)]
 pub fn run(with_panel: bool) -> Result<(), String> {

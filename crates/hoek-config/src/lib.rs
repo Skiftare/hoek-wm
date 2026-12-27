@@ -14,6 +14,7 @@ pub struct Config {
     pub appearance: AppearanceConfig,
     pub panel: PanelConfig,
     pub launcher: LauncherConfig,
+    pub terminal: TerminalConfig,
     pub hotkeys: HotkeyConfig,
     pub rules: Vec<WindowRule>,
 }
@@ -116,6 +117,80 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self { max_results: 8 }
     }
+}
+
+/// Optional user-selected terminal. Omitting program uses the native fallback order.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalConfig {
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    /// Offer the Windows Terminal installation page at most once per session.
+    pub suggest_install: bool,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            program: None,
+            args: Vec::new(),
+            suggest_install: true,
+        }
+    }
+}
+
+impl TerminalConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(program) = &self.program {
+            ensure(
+                valid_terminal_exe(program),
+                "terminal.program: expected an absolute local-drive .exe path, without quotes or traversal",
+            )?;
+        } else {
+            ensure(
+                self.args.is_empty(),
+                "terminal.args: requires terminal.program",
+            )?;
+        }
+        ensure(
+            self.args.len() <= 64
+                && self.args.iter().all(|arg| arg.encode_utf16().count() <= 4096
+                    && !arg.chars().any(|c| c.is_control()))
+                && self.args.iter().map(|arg| arg.encode_utf16().count() + 1).sum::<usize>() <= 12000,
+            "terminal.args: expected at most 64 literal arguments, without control characters (12000 UTF-16 units total)",
+        )
+    }
+}
+
+/// Lexically validate a local Windows path on every build host without opening it.
+/// Availability is checked only when the user requests a terminal launch.
+fn valid_terminal_exe(program: &str) -> bool {
+    let b = program.as_bytes();
+    if b.len() < 7
+        || program.encode_utf16().count() > 4096
+        || !b[0].is_ascii_alphabetic()
+        || b[1] != b':'
+        || !matches!(b[2], b'/' | b'\\')
+    {
+        return false;
+    }
+    let rest = &program[3..];
+    if rest
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let mut components = rest.split(['/', '\\']);
+    let Some(last) = components.next_back() else {
+        return false;
+    };
+    let valid_component =
+        |component: &str| !component.trim().is_empty() && !component.ends_with([' ', '.']);
+    valid_component(last)
+        && last.len() > 4
+        && last.to_ascii_lowercase().ends_with(".exe")
+        && components.all(valid_component)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -234,6 +309,7 @@ impl Config {
             (1..=64).contains(&self.launcher.max_results),
             "launcher.max_results: expected 1..64",
         )?;
+        self.terminal.validate()?;
         ensure(self.rules.len() <= 256, "rules: maximum 256 entries")?;
         for (i, rule) in self.rules.iter().enumerate() {
             ensure(
@@ -331,6 +407,7 @@ fn default_bindings() -> BTreeMap<String, String> {
         ("stack-right", "Mod+I"),
         ("unstack", "Mod+O"),
         ("launcher", "Mod+Space"),
+        ("terminal", "Win+Enter"),
         ("grow", "Mod+Period"),
         ("shrink", "Mod+Comma"),
         ("toggle-float", "Mod+F"),

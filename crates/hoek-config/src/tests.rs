@@ -12,6 +12,7 @@ fn empty_and_sample_match_builtins() {
     assert_eq!(labeled.appearance, builtin.appearance);
     assert_eq!(labeled.panel, builtin.panel);
     assert_eq!(labeled.launcher, builtin.launcher);
+    assert_eq!(labeled.terminal, builtin.terminal);
     assert_eq!(labeled.rules, builtin.rules);
 }
 
@@ -20,15 +21,23 @@ fn triple_modifier_defaults_are_distinct_and_avoid_office_key() {
     let c = Config::default();
     assert_eq!(c.hotkeys.modifier, "Win+Ctrl+Alt");
     let b = c.bindings().unwrap();
-    assert_eq!(b.len(), 34);
+    assert_eq!(b.len(), 35);
     assert_eq!(
         b.iter()
             .map(|b| (b.modifiers, b.vk))
             .collect::<HashSet<_>>()
             .len(),
-        34
+        35
     );
-    assert!(b.iter().all(|b| b.modifiers == 11));
+    assert!(b
+        .iter()
+        .filter(|b| b.action != "terminal")
+        .all(|b| b.modifiers == 11));
+    assert!(b.contains(&Binding {
+        action: "terminal".into(),
+        modifiers: 8,
+        vk: 0x0d
+    }));
     assert!(b.contains(&Binding {
         action: "move-left".into(),
         modifiers: 11,
@@ -160,4 +169,86 @@ fn supports_windows_utf8_bom_and_partial_tables() {
     assert_eq!(cfg.panel.edge, Edge::Bottom);
     assert_eq!(cfg.panel.height_px, 30);
     assert_eq!(cfg.appearance.radius_px, 0);
+}
+
+#[test]
+fn terminal_is_optional_independent_of_mod_and_rebindable() {
+    let cfg = Config::from_toml("[hotkeys]\nmod='Ctrl+Alt'").unwrap();
+    assert!(cfg.bindings().unwrap().contains(&Binding {
+        action: "terminal".into(),
+        modifiers: 8,
+        vk: 0x0d
+    }));
+    assert_eq!(cfg.terminal, TerminalConfig::default());
+    assert!(cfg.terminal.suggest_install);
+    assert!(
+        !Config::from_toml("[terminal]\nsuggest_install=false")
+            .unwrap()
+            .terminal
+            .suggest_install
+    );
+    let cfg = Config::from_toml("[hotkeys.bindings]\nterminal='Mod+Enter'").unwrap();
+    assert!(cfg.bindings().unwrap().contains(&Binding {
+        action: "terminal".into(),
+        modifiers: 11,
+        vk: 0x0d
+    }));
+    let cfg = Config::from_toml("[hotkeys.bindings]\nterminal=''").unwrap();
+    assert!(!cfg
+        .bindings()
+        .unwrap()
+        .iter()
+        .any(|b| b.action == "terminal"));
+    assert!(Config::from_toml("[hotkeys.bindings]\nlauncher='Win+Enter'").is_err());
+}
+
+#[test]
+fn terminal_arguments_and_paths_are_validated_without_file_access() {
+    let cfg = Config::from_toml(
+        r#"
+[terminal]
+program = 'C:\Program Files\Custom Terminal\terminal.EXE'
+args = ["--profile", "My profile", ""]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.terminal.program.as_deref(),
+        Some(r"C:\Program Files\Custom Terminal\terminal.EXE")
+    );
+    assert_eq!(cfg.terminal.args, ["--profile", "My profile", ""]);
+    assert!(Config::from_toml("[terminal]\nprogram='D:/Tools/terminal.exe'").is_ok());
+    for program in [
+        "",
+        "terminal.exe",
+        r"C:terminal.exe",
+        r"\terminal.exe",
+        r"\\server\share\terminal.exe",
+        r"\\?\C:\terminal.exe",
+        r"C:\..\terminal.exe",
+        r"C:\tools\terminal.cmd",
+        r#"C:\tools\terminal.exe -n"#,
+        r#""C:\tools\terminal.exe""#,
+        r"C:\tools\terminal.exe:stream.exe",
+        r"C:\tools\terminal.exe ",
+        r"C:\tools\.\terminal.exe",
+        r"C:\tools\\terminal.exe",
+        r"C:\tools.\terminal.exe",
+    ] {
+        let s = format!("[terminal]\nprogram='{program}'");
+        assert!(Config::from_toml(&s).is_err(), "unexpected path: {program}");
+    }
+    assert!(Config::from_toml("[terminal]\nargs=['--arg']").is_err());
+    assert!(Config::from_toml(
+        r#"[terminal]
+program='C:\terminal.exe'
+args=["\u0000"]"#
+    )
+    .is_err());
+    let too_many = TerminalConfig {
+        program: Some("C:/terminal.exe".to_string()),
+        args: vec![String::new(); 65],
+        ..TerminalConfig::default()
+    };
+    assert!(too_many.validate().is_err());
 }
