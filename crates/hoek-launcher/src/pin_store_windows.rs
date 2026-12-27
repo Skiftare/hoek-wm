@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetDriveTypeW,GetFileInformationByHandle,
         MoveFileExW,ReplaceFileW,FILE_ATTRIBUTE_DIRECTORY,FILE_ATTRIBUTE_READONLY,FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_LIST_DIRECTORY,
-        FILE_SHARE_READ,FILE_SHARE_DELETE,MOVEFILE_WRITE_THROUGH},
+        FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,MOVEFILE_WRITE_THROUGH},
     System::Com::{CoInitializeEx,CoTaskMemFree,CoUninitialize,COINIT_APARTMENTTHREADED,COINIT_DISABLE_OLE1DDE},
     UI::Shell::{SHGetKnownFolderPath,FOLDERID_LocalAppData,KF_FLAG_DONT_VERIFY},
 };
@@ -97,14 +97,16 @@ fn ordinary_file(file:&File)->Result<BY_HANDLE_FILE_INFORMATION,PinError>{
     Ok(i)
 }
 
-fn open_directory(path:&Path)->Result<Option<File>,PinError>{
+fn open_directory(path:&Path,allow_child_write:bool)->Result<Option<File>,PinError>{
     // Opening the final component without following a junction/symlink, and
     // retaining each already-checked ancestor handle, prevents normal directory
     // moves/deletion during the short operation. Deny write/delete sharing on
     // the directory objects. Request FILE_LIST_DIRECTORY (but never list) so
     // sharing participates in a data-access open, not metadata-only access.
-    // If the OS cannot grant this, fail closed.
-    let f=match OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY).share_mode(FILE_SHARE_READ)
+    // The final Hoek directory alone can share writes during the atomic
+    // child rename. It still denies delete, so it cannot be renamed/swapped.
+    let share=FILE_SHARE_READ|if allow_child_write{FILE_SHARE_WRITE}else{0};
+    let f=match OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY).share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path){
         Ok(f)=>f,
         Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
@@ -130,21 +132,21 @@ impl Guard{
         // directory handles retained. No recursive traversal or enumerating.
         let ancestors:Vec<_>=base.ancestors().filter(|p|p.is_absolute()).collect();
         for path in ancestors.into_iter().rev(){
-            let handle=open_directory(path)?.ok_or_else(||storage("Launcher pins: application data directory is missing"))?;
+            let handle=open_directory(path,false)?.ok_or_else(||storage("Launcher pins: application data directory is missing"))?;
             handles.push(handle);
         }
         Ok(Self{dir:base.join("Hoek"),handles,has_hoek:false})
     }
     fn hoek(&mut self,create:bool)->Result<bool,PinError>{
         if self.has_hoek{return Ok(true);}
-        let mut handle=open_directory(&self.dir)?;
+        let mut handle=open_directory(&self.dir,false)?;
         if handle.is_none() && create{
             match fs::create_dir(&self.dir){
                 Ok(())=>{},
                 Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
                 Err(e)=>return Err(io_error("cannot create Hoek preferences directory",e)),
             }
-            handle=open_directory(&self.dir)?;
+            handle=open_directory(&self.dir,false)?;
             if handle.is_none(){return Err(storage("Launcher pins: newly created preference directory disappeared"));}
         }
         if let Some(handle)=handle{
@@ -152,6 +154,37 @@ impl Guard{
             self.has_hoek=true;
         }
         Ok(self.has_hoek)
+    }
+    /// Windows same-directory MoveFileEx/ReplaceFile needs write sharing on
+    /// the immediate destination directory. While our exclusive lock file
+    /// and synced stage occupy Hoek, open a second same-identity handle
+    /// sharing read/write but still denying delete; only then drop the strict
+    /// handle. This leaves no directory-rename gap. All other ancestors stay
+    /// strict; a reparse point cannot be set on a nonempty directory.
+    fn permit_child_rename(&mut self)->Result<(),PinError>{
+        if !self.has_hoek{return Err(storage("Launcher pins: preference directory unavailable"));}
+        let old=self.handles.last().ok_or_else(||storage("Launcher pins: directory guard unavailable"))?;
+        let old_info=information(old)?;
+        if old_info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)!=FILE_ATTRIBUTE_DIRECTORY{
+            return Err(PinError::Conflict);
+        }
+        let compatible=open_directory(&self.dir,true)?.ok_or(PinError::Conflict)?;
+        if identity(&information(&compatible)?)!=identity(&old_info){return Err(PinError::Conflict);}
+        // Never drop both handles simultaneously: both deny FILE_SHARE_DELETE.
+        let previous=self.handles.pop().ok_or(PinError::Conflict)?;
+        self.handles.push(compatible);
+        drop(previous);
+        Ok(())
+    }
+    fn verify_hoek(&self)->Result<(),PinError>{
+        let held=self.handles.last().ok_or(PinError::Conflict)?;
+        let info=information(held)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)!=FILE_ATTRIBUTE_DIRECTORY{
+            return Err(PinError::Conflict);
+        }
+        let current=open_directory(&self.dir,true)?.ok_or(PinError::Conflict)?;
+        if identity(&information(&current)?)!=identity(&info){return Err(PinError::Conflict);}
+        Ok(())
     }
     fn target(&self)->PathBuf{self.dir.join(FILE_NAME)}
     fn lock(&self)->Result<File,PinError>{
@@ -174,9 +207,9 @@ struct Held {
     readonly:bool,
 }
 fn read_ordinary(path:&Path)->Result<Option<Held>,PinError>{
-    // Deny direct writes while retaining the read snapshot; allow a rename by
-    // our own ReplaceFileW. External rename-capable editors are covered by
-    // optimistic byte/identity rechecks, not a fictional atomic CAS.
+    // Deny direct writes while retaining the read snapshot. Release the
+    // probe immediately before the guarded atomic rename; external editors
+    // are covered by optimistic byte/identity checks, not a kernel CAS.
     let mut file=match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path){
         Ok(f)=>f,
@@ -274,9 +307,11 @@ impl PinStore{
             return Err(storage("Launcher pins: preference file is read-only"));
         }
         let mut stage=Stage::write(&guard,&bytes)?;
-        // Reread exact target and replacement just before commit. Guard all
-        // ancestors and keep the latest target read handle through commit so
-        // ordinary direct content writers cannot race.
+        guard.permit_child_rename()?;
+        // Reread both exact ordinary files just before commit. The per-user
+        // lock excludes cooperating writers, ancestors stay guarded and same
+        // parent identity remains pinned. External editors ignoring the lock
+        // can still race after these handles close, as documented.
         let latest=read_ordinary(&target)?;
         if self.snapshot.plan(&desired,bytes_of(&latest))? != (ApplyPlan::Stage{bytes:bytes.clone(),existed})
             || latest.as_ref().map(|h|h.identity)!=current.as_ref().map(|h|h.identity)
@@ -285,12 +320,13 @@ impl PinStore{
         }
         let staged=read_ordinary(&stage.path)?.ok_or_else(||storage("Launcher pins: staged file disappeared"))?;
         if staged.identity!=stage.identity || staged.bytes!=bytes || staged.readonly{return Err(PinError::Conflict);}
-        // ReplaceFileW needs write/ACL access to the replacement. Drop its read
-        // probe immediately before invocation. Other Hoek writers cannot race
-        // while the per-user lock and directory guards remain held.
-        drop(staged);
+        guard.verify_hoek()?;
         let source_w=wide(&stage.path);
         let target_w=wide(&target);
+        // ReplaceFileW/MoveFileExW can fail for open source or target handles
+        // despite delete sharing; release only the verified file probes, not
+        // the per-user writer lock or the no-delete directory guards.
+        drop(staged);drop(latest);drop(current);
         stage.cleanup=false;
         let result=unsafe{
             if existed{
@@ -307,8 +343,7 @@ impl PinStore{
             // or remove a name automatically after this boundary.
             return Err(io_error("replacement failed; reopen pins to inspect the actual revision",io::Error::last_os_error()));
         }
-        // Keep both exact read snapshots alive until the operation completes.
-        drop(latest);drop(current);
+        guard.verify_hoek().map_err(|_|storage("Launcher pins: update may have landed; reopen before retrying"))?;
         let written=read_ordinary(&target).map_err(|_|storage("Launcher pins: update may have landed; reopen before retrying"))?;
         if bytes_of(&written)!=Some(bytes.as_slice()){
             return Err(storage("Launcher pins: update not verified; reopen before retrying"));
