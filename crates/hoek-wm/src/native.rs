@@ -30,6 +30,9 @@ const SYNC: u32 = 1;
 const DISCOVER: u32 = 2;
 const FOCUS: u32 = 4;
 const INPUT_DESKTOP:u32=8;
+// Future 2.x: refresh monitor-specific logical layout policy only on
+// topology/work-area/DPI/session events, not every discovered window.
+const LAYOUT_TOPOLOGY:u32=16;
 const INPUT_SESSION_LOST:u32=WM_APP+33;
 const INPUT_SESSION_READY:u32=WM_APP+34;
 const DESKTOP_TIMER:usize=3;
@@ -109,7 +112,7 @@ unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
 }
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg!=0 && msg==EXPLORER_RESTART.load(Ordering::Acquire){
-        signal(SYNC|DISCOVER);return 0;
+        signal(SYNC|DISCOVER|LAYOUT_TOPOLOGY);return 0;
     }
     match msg {
         WM_WTSSESSION_CHANGE=>{
@@ -125,7 +128,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
-            signal(SYNC | DISCOVER);
+            signal(SYNC | DISCOVER | LAYOUT_TOPOLOGY);
             0
         }
         WM_CLOSE => {
@@ -652,6 +655,17 @@ impl Controller{
         self.hotkey_property("Hoek.LogicalHookStatus",hook_status);
     }
 }
+// Consume only the dedicated topology bit, preserving discovery/focus
+// signals. Pending survives a debounce consumed during drag/secure pause;
+// refresh at the next permitted reconciliation/action. No periodic CCD read.
+fn refresh_layout_if_needed(mgr:&mut Manager,pending:&mut bool){
+    let signaled=DIRTY.fetch_and(!LAYOUT_TOPOLOGY,Ordering::AcqRel)&LAYOUT_TOPOLOGY!=0;
+    if *pending||signaled {
+        mgr.refresh_layout_topology();
+        *pending=false;
+    }
+}
+
 pub fn run(with_panel: bool) -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let mut path: Option<PathBuf> = None;
@@ -790,6 +804,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
     mgr.reconcile(true,true,None);
     publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
     let mut session_paused=false;
+    let mut layout_topology_pending=false;
     // Explorer virtual desktops have no stable public notification ABI. This
     // low-rate active-session fallback checks only current ID/ordered count;
     // no enumeration or reflow happens when unchanged. Never poll input keys.
@@ -840,6 +855,8 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                         }
                         session_paused=false;
                         if poll_allowed{SetTimer(control.handle,DESKTOP_TIMER,DESKTOP_POLL_MS,None);}
+                        layout_topology_pending=true;
+                        refresh_layout_if_needed(&mut mgr,&mut layout_topology_pending);
                         mgr.reconcile(true,true,None);publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
                     continue;
@@ -853,6 +870,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                         safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break;
                     }
                     if !session_paused && DRAGGING.load(Ordering::Acquire)==0 && mgr.poll_desktop_changed(){
+                        refresh_layout_if_needed(&mut mgr,&mut layout_topology_pending);
                         mgr.reconcile(true,false,None);publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
                     continue;
@@ -863,6 +881,9 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                         for id in guard.drain(){
                             if !guard.active() || !crate::input::same_input_desktop(){safety_reason=Some("Logical modifier/input desktop changed; restoring the desktop.".into());break}
                             if let Some(action)=logical_keys.get(&id){
+                                if DRAGGING.load(Ordering::Acquire)==0{
+                                    refresh_layout_if_needed(&mut mgr,&mut layout_topology_pending);
+                                }
                                 mgr.action(action);publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                             }
                         }
@@ -886,6 +907,9 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                         if active_hook.as_ref().is_some_and(|guard|!guard.active()){
                             safety_reason=Some("Logical modifier stopped; restoring the desktop.".into());break;
                         }
+                        if DRAGGING.load(Ordering::Acquire)==0{
+                            refresh_layout_if_needed(&mut mgr,&mut layout_topology_pending);
+                        }
                         mgr.action(action);
                         publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
@@ -898,6 +922,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                         safety_reason=Some("Logical modifier/input desktop changed; restoring the desktop.".into());break;
                     }
                     if !session_paused && DRAGGING.load(Ordering::Acquire) == 0 {
+                        refresh_layout_if_needed(&mut mgr,&mut layout_topology_pending);
                         mgr.reconcile(false, false, None);
                         publish_status(control.handle,ws,status,&mut published,&mut previous_status,&mgr);
                     }
@@ -917,6 +942,7 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                         timer = false;
                     }
                     let flags = DIRTY.swap(0, Ordering::AcqRel);
+                    if flags&LAYOUT_TOPOLOGY!=0{layout_topology_pending=true;}
                     let drag = DRAG_END.swap(0, Ordering::AcqRel);
                     // Explorer virtual desktops share the normal Win32 input
                     // desktop. A switch between them is ordinary reconciliation.
@@ -927,13 +953,15 @@ pub fn run(with_panel: bool) -> Result<(), String> {
                             session_paused=true;KillTimer(control.handle,DESKTOP_TIMER);
                         }else if session_paused{
                             session_paused=false;
+                            layout_topology_pending=true;
                             if poll_allowed{SetTimer(control.handle,DESKTOP_TIMER,DESKTOP_POLL_MS,None);}
                         }
                     }
                     if active_hook.as_ref().is_some_and(|guard|!guard.active() || !crate::input::same_input_desktop()){
                         safety_reason=Some("Logical modifier/input desktop changed; restoring the desktop.".into());break;
                     }
-                    if !session_paused && flags != 0 && DRAGGING.load(Ordering::Acquire) == 0 {
+                    if !session_paused && (flags != 0 || layout_topology_pending) && DRAGGING.load(Ordering::Acquire) == 0 {
+                        refresh_layout_if_needed(&mut mgr,&mut layout_topology_pending);
                         mgr.reconcile(
                             flags & DISCOVER != 0,
                             flags & FOCUS != 0,

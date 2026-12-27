@@ -14,6 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+#[path="layout_monitors.rs"]
+mod layout_monitors;
+#[path="geometry_snapshot.rs"]
+pub(crate) mod geometry_snapshot;
+use layout_monitors::{LayoutPolicies, valid_work_area};
 type Desk = (Monitor,DesktopId);
 fn membership_matches(backend:&DesktopBackend,current:Option<DesktopId>,id:Id)->bool {
     desktop_policy::current_membership(current.map(|d|d.0),
@@ -73,6 +78,7 @@ pub struct Manager {
     config_path: Option<PathBuf>,
     managed: HashMap<Id, Managed>,
     layouts: BTreeMap<Desk, Layout>,
+    layout_policies:LayoutPolicies,
     desktops:DesktopBackend,
     current:Option<DesktopId>,
     ordered:Vec<DesktopId>,
@@ -89,12 +95,17 @@ impl Manager {
         let desktops=DesktopBackend::open().map_err(|e|format!("Native virtual desktop backend unavailable: {e}. Use Windows Win+Tab; Hoek did not activate."))?;
         let initial=desktops.snapshot()?;
         if !initial.ordered.contains(&initial.active){return Err("Current native desktop unknown; Hoek did not activate".into());}
+        // Resolve logical global defaults and, only if configured, read a
+        // verified display inventory. No window mutation during observation.
+        let layout_policies=LayoutPolicies::observe(&cfg.layout)?;
+        eprintln!("hoek-wm: {}",layout_policies.diagnostic());
         Ok(Self {
             cfg,
             journal,
             config_path,
             managed: HashMap::new(),
             layouts: BTreeMap::new(),
+            layout_policies,
             desktops,current:Some(initial.active),ordered:initial.ordered,pending_switch:None,snapshot_retry:None,
             terminal: Default::default(),
             focus: None,
@@ -104,12 +115,34 @@ impl Manager {
         })
     }
     fn layout(&mut self, desk: Desk) -> &mut Layout {
-        let gap = self.cfg.layout.gap_px;
-        let width = self.cfg.layout.default_width_percent;
-        self.layouts
-            .entry(desk)
-            .or_insert_with(|| Layout::new(gap, width))
+        let effective=self.layout_policies.for_monitor(desk.0);
+        let width=effective.default_width_percent;
+        // Core placements use physical pixels; scale the logical preference
+        // exactly once for this monitor, not for the active/primary display.
+        let gap=os::scaled_gap(desk.0,effective.gap_px);
+        let layout=self.layouts.entry(desk).or_insert_with(||Layout::new(gap,width));
+        // Existing user-resized fixed widths remain in the core; only the
+        // default for ordinary columns is changed. No OS placement here.
+        layout.set_gap(gap);
+        layout.set_default_width_percent(width);
+        layout
     }
+
+    /// Future native display-dirty signal calls this BEFORE reconcile on
+    /// topology/work-area/DPI/session changes. No polling and no window
+    /// movement: only logical policy metadata is refreshed here.
+    pub fn refresh_layout_topology(&mut self){
+        if self.stopped{return;}
+        let previous=self.layout_policies.diagnostic();
+        match LayoutPolicies::observe(&self.cfg.layout){
+            Ok(next)=>self.layout_policies=next,
+            Err(e)=>self.layout_policies.invalidate(&e),
+        }
+        let status=self.layout_policies.diagnostic();
+        if previous!=status{eprintln!("hoek-wm: {status}");}
+    }
+
+    pub fn layout_status(&self)->String{self.layout_policies.diagnostic()}
     fn apply_snapshot(&mut self,snapshot:DesktopSnapshot){
         self.snapshot_retry=None;
         let before=self.current;
@@ -620,9 +653,14 @@ impl Manager {
         // placement/minimize/unpark/foreground requests.
         let desks:Vec<Desk>=self.layouts.keys().copied().filter(|d|d.1==current).collect();
         for desk in desks{
-            let Some((area,_))=os::work(desk.0)else{continue};
+            let Some((area,bounds))=os::work(desk.0)else{continue};
+            if !valid_work_area(area,bounds){continue;}
+            let effective=self.layout_policies.for_monitor(desk.0);
+            let gap=os::scaled_gap(desk.0,effective.gap_px);
+            let width=effective.default_width_percent;
             let l=self.layouts.get_mut(&desk).unwrap();
-            l.set_gap(os::scaled_gap(desk.0,self.cfg.layout.gap_px));
+            l.set_gap(gap);
+            l.set_default_width_percent(width);
             for p in l.placements(area){
                 let id=p.id.0 as Id;
                 let Some(w)=self.managed.get_mut(&id)else{continue};
@@ -872,7 +910,8 @@ impl Manager {
         let dir=|s:&str|match s{
             "left"=>Some(Direction::Left),"right"=>Some(Direction::Right),"up"=>Some(Direction::Up),"down"=>Some(Direction::Down),_=>None,
         };
-        let Some((area,_))=os::work(desk.0)else{return};
+        let Some((area,bounds))=os::work(desk.0)else{return};
+        if !valid_work_area(area,bounds){return;}
         let l=self.layout(desk);
         let mut focus=false;
         if let Some(d)=action.strip_prefix("focus-").and_then(dir){focus=l.focus_direction(d).is_some();}

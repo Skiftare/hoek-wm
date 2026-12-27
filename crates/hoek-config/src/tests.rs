@@ -711,3 +711,107 @@ fn font_height_scale_applies_once_after_dpi_and_preserves_sign() {
     let invalid=LauncherConfig{ text_scale_percent:99, ..LauncherConfig::default() };
     assert!(invalid.scale_font_height(-20).is_err());
 }
+
+#[test]
+fn layout_presets_optional_fields_preserve_legacy_numeric_defaults_and_custom_values() {
+    let builtin=Config::default();
+    let sample=Config::from_toml(include_str!("../config.example.toml")).unwrap();
+    assert_eq!(sample.layout,builtin.layout);
+    assert_eq!(sample.layout.default_width_preset,None);
+    assert!(sample.layout.width_presets.is_empty());
+    assert!(sample.layout.monitors.is_empty());
+    assert_eq!(sample.layout.resolve_global().unwrap(),EffectiveLayout{
+        gap_px:8,default_width_percent:48,width_preset:None,prevent_minimize:true
+    });
+    let old=Config::from_toml("[layout]\ngap_px=13\ndefault_width_percent=57\nprevent_minimize=false").unwrap();
+    assert_eq!(old.layout.resolve_global().unwrap(),EffectiveLayout{
+        gap_px:13,default_width_percent:57,width_preset:None,prevent_minimize:false
+    });
+    assert_eq!(old.layout.default_width_percent,57);
+}
+
+#[test]
+fn layout_selected_named_defaults_resolve_without_rewriting_numeric_baseline() {
+    let c=Config::from_toml(r#"
+[layout]
+gap_px=11
+default_width_percent=52
+default_width_preset="coding"
+[[layout.width_presets]]
+name="coding"
+width_percent=63
+[[layout.monitors]]
+selector="primary"
+gap_px=4
+[[layout.monitors]]
+selector="device:fixture-secondary"
+default_width_percent=72
+"#).unwrap();
+    assert_eq!(c.layout.gap_px,11);
+    assert_eq!(c.layout.default_width_percent,52); // raw legacy preference unchanged
+    assert_eq!(c.layout.default_width_preset.as_deref(),Some("coding"));
+    let global=c.layout.resolve_global().unwrap();
+    assert_eq!((global.gap_px,global.default_width_percent),(11,63));
+    assert_eq!(global.width_preset.as_deref(),Some("coding"));
+    let observed=[
+        monitor_prefs::MonitorObservation{runtime_id:2,stable_path:Some("FIXTURE-SECONDARY".into()),primary:false,dpi:144},
+        monitor_prefs::MonitorObservation{runtime_id:1,stable_path:Some("fixture-primary".into()),primary:true,dpi:96},
+    ];
+    let resolved=c.layout.resolve_monitors(&observed).unwrap();
+    assert_eq!(resolved.global,global);
+    assert_eq!(resolved.monitors[0].runtime_id,1);
+    assert_eq!((resolved.monitors[0].layout.gap_px,resolved.monitors[0].layout.default_width_percent),(4,63));
+    assert_eq!((resolved.monitors[1].layout.gap_px,resolved.monitors[1].layout.default_width_percent),(11,72));
+    assert_eq!(resolved.monitors[1].layout.width_preset,None);
+    assert_eq!(resolved.monitors[1].dpi,144);
+    assert_eq!(resolved.rule_status,vec![monitor_prefs::RuleStatus::Matched{runtime_id:1},
+        monitor_prefs::RuleStatus::Matched{runtime_id:2}]);
+    assert_eq!(c.layout.default_width_percent,52);
+    assert_eq!(c.layout.gap_px,11);
+}
+
+#[test]
+fn layout_schema_rejects_duplicate_reserved_missing_and_transient_values() {
+    for invalid in [
+        "[layout]\ndefault_width_preset='missing'",
+        "[layout]\ndefault_width_preset=''",
+        "[[layout.width_presets]]\nname='half'\nwidth_percent=55",
+        "[[layout.width_presets]]\nname='coding'\nwidth_percent=101",
+        "[[layout.width_presets]]\nname='same'\nwidth_percent=30\n[[layout.width_presets]]\nname='same'\nwidth_percent=50",
+        "[[layout.monitors]]\nselector='primary'\ngap_px=97",
+        "[[layout.monitors]]\nselector='device:DISPLAY1'\ngap_px=4",
+        "[[layout.monitors]]\nselector='device:ccd-one'\ndefault_width_preset='absent'",
+        "[[layout.monitors]]\nselector='primary'\ndefault_width_percent=60\ndefault_width_preset='wide'",
+        "[[layout.monitors]]\nselector='primary'\ncommand='calc'",
+        "[[layout.monitors]]\nselector='device:CCD-X'\n[[layout.monitors]]\nselector='device:ccd-x'",
+    ] {
+        assert!(Config::from_toml(invalid).is_err(),"unexpected layout acceptance: {invalid}");
+    }
+}
+
+#[test]
+fn layout_settings_editor_noop_and_unrelated_apply_preserve_named_rules_and_comments() {
+    let d=tempfile::tempdir().unwrap();
+    let p=d.path().join("config.toml");
+    let source="\u{feff}# saved layout\n[layout]\ngap_px=13 # numeric baseline\ndefault_width_percent=57\ndefault_width_preset='coding' # deliberate named choice\n[[layout.width_presets]]\nname='coding'\nwidth_percent=64 # custom\n[[layout.monitors]]\nselector='primary'\ngap_px=5 # laptop\n[[layout.monitors]]\nselector='device:fixture-secondary'\ndefault_width_percent=72 # PC\n[theme]\npreset='paper'\n";
+    std::fs::write(&p,source).unwrap();
+    let before=Config::from_toml(source).unwrap().layout;
+    let mut editor=SettingsEditor::open(Some(&p)).unwrap();
+    editor.apply(editor.settings()).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(),source);
+    let mut settings=editor.settings();
+    settings.wallpaper=Wallpaper::Amber;
+    editor.apply(settings).unwrap();
+    let saved=std::fs::read_to_string(&p).unwrap();
+    assert!(saved.starts_with('\u{feff}'));
+    for preserved in ["# saved layout","gap_px=13 # numeric baseline","default_width_percent=57",
+        "default_width_preset='coding' # deliberate named choice","width_percent=64 # custom",
+        "selector='primary'","gap_px=5 # laptop","selector='device:fixture-secondary'","default_width_percent=72 # PC","preset='paper'"]
+    {
+        assert!(saved.contains(preserved),"missing {preserved}");
+    }
+    let c=Config::from_toml(&saved).unwrap();
+    assert_eq!(c.layout,before);
+    assert_eq!(c.layout.resolve_global().unwrap().default_width_percent,64);
+    assert_eq!(c.desktop.wallpaper,Wallpaper::Amber);
+}

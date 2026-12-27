@@ -229,6 +229,17 @@ mod native {
                 _=>Some(false),
             }
         }
+        /// Internal session identity for a redacted geometry snapshot map.
+        /// Return the claim cookie only for a currently verified claim made
+        /// by this live journal instance. Never serialize/expose this token;
+        /// use it only to detect recycled HWNDs and allocate a fresh opaque ID.
+        /// The caller must revalidate before publishing asynchronously.
+        pub(crate) fn ownership_token(&self,id:usize)->Option<u64>{
+            let key=id as u64;
+            if !self.claimed.contains(&key){return None}
+            let record=self.state.0.get(&key)?;
+            (owner(record.owner)==Owner::Match).then_some(record.owner.cookie)
+        }
         fn save(&mut self,next:State)->Result<()>{
             let data=encode(&next)?;
             let temp=self.path.with_file_name(format!("window-recovery-{:016x}.tmp",random()?));

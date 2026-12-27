@@ -1,5 +1,12 @@
 //! Pure event-driven geometry model; one Layout per monitor/workspace.
 #![forbid(unsafe_code)]
+
+// Future 2.x read-only, geometry-only overview contract.
+pub mod overview_model;
+pub mod protocol_model;
+pub mod wire_frame;
+pub mod read_only_ipc;
+pub mod module_manifest;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct WindowId(pub u64);
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]

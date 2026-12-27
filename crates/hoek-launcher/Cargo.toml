@@ -6,6 +6,10 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 hoek-config = { path = "../hoek-config" }
+# Overview is linked into this hub process; never starts the panel executable.
+hoek-core = { path = "../hoek-core" }
+hoek-panel = { path = "../hoek-panel" }
+winapi = { version = "0.3.9", features = ["windef", "winuser"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
   "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_UI_HiDpi",

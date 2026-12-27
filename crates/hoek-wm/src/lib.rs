@@ -29,6 +29,14 @@ mod restore;
 mod terminal;
 #[cfg(any(windows, test))]
 mod viewport;
+// Future IPC first slice is compiled/link-tested only. No production
+// endpoint or listener until actual interactive ACL/identity validation.
+#[cfg(all(windows, test))]
+mod ipc_readonly;
+// Portable snapshot adapter tests; native manager declares its own child.
+#[cfg(all(test, not(windows)))]
+#[path = "geometry_snapshot.rs"]
+mod geometry_snapshot_tests;
 #[cfg(windows)]
 pub fn run(with_panel: bool) -> Result<(), String> {
     native::run(with_panel)

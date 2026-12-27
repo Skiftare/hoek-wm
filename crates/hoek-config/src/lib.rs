@@ -68,10 +68,18 @@ impl<'de> Deserialize<'de> for Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LayoutConfig {
+    /// Legacy numeric baseline (DIPs); no automatic effective mutation.
     pub gap_px: i32,
+    /// Legacy numeric baseline; preserved even with an explicit named preset.
     pub default_width_percent: u8,
     /// Restore user-minimized tiled windows; Hoek-managed parking remains allowed.
     pub prevent_minimize: bool,
+    /// Optional future declarative width selection; consumers must explicitly
+    /// resolve it, not treat the stored legacy numeric width as rewritten.
+    pub default_width_preset: Option<String>,
+    pub width_presets: Vec<NamedWidthPreset>,
+    /// Optional per-monitor logical preferences, using verified device/primary selectors.
+    pub monitors: Vec<MonitorLayoutRule>,
 }
 
 impl Default for LayoutConfig {
@@ -80,7 +88,37 @@ impl Default for LayoutConfig {
             gap_px: 8,
             default_width_percent: 48,
             prevent_minimize: true,
+            default_width_preset: None,
+            width_presets: Vec::new(),
+            monitors: Vec::new(),
         }
+    }
+}
+
+impl LayoutConfig {
+    pub fn layout_prefs(&self) -> LayoutPrefs {
+        LayoutPrefs {
+            default_width_preset: self.default_width_preset.clone(),
+            width_presets: self.width_presets.clone(),
+            monitors: self.monitors.clone(),
+        }
+    }
+
+    /// Future manager foundation: validated effective logical global layout.
+    /// No OS action, no file mutation, and no existing column state change.
+    pub fn resolve_global(&self) -> Result<EffectiveLayout, ConfigError> {
+        self.layout_prefs().resolve_global(self)
+            .map_err(|e| ConfigError(e.to_string()))
+    }
+
+    /// Future manager foundation: resolve a supplied native observation,
+    /// preserving exact primary/device matching and ambiguity diagnostics.
+    /// Actual geometry/DPI scaling and window management remain with the host.
+    pub fn resolve_monitors(
+        &self, observations: &[monitor_prefs::MonitorObservation],
+    ) -> Result<ResolvedLayouts, ConfigError> {
+        self.layout_prefs().resolve(self, observations)
+            .map_err(|e| ConfigError(e.to_string()))
     }
 }
 
@@ -473,14 +511,8 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        ensure(
-            (0..=96).contains(&self.layout.gap_px),
-            "layout.gap_px: expected 0..96",
-        )?;
-        ensure(
-            (10..=100).contains(&self.layout.default_width_percent),
-            "layout.default_width_percent: expected 10..100",
-        )?;
+        self.layout.layout_prefs().validate(&self.layout)
+            .map_err(|e| ConfigError(e.to_string()))?;
         self.theme.validate().map_err(|e| ConfigError(e.to_string()))?;
         ensure(
             self.appearance.radius_px <= 32,
@@ -913,8 +945,13 @@ pub use monitor_prefs::{MonitorPrefs, MonitorRule, PanelScope};
 pub mod theme_presets;
 pub use theme_presets::{ResolvedTheme, ThemePatch, ThemeSpec};
 
+pub mod layout_presets;
+pub use layout_presets::{EffectiveLayout, EffectiveMonitorLayout, LayoutPrefs,
+    MonitorLayoutRule, NamedWidthPreset, ResolvedLayouts};
+
 mod settings_editor;
 pub use settings_editor::{
     DesktopSettings, SettingsEditor, ThemePresetChoice,
     HotkeyEdit, HotkeyEditor, HotkeyPreview, HotkeyRow,
+    LayoutWidthEditor, LayoutWidthOption, LayoutWidthPreview, LayoutWidthSelection,
 };

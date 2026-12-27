@@ -317,7 +317,21 @@ impl SettingsEditor {
             return Err(error("Settings Apply would change an unrelated configuration value; edit manually"));
         }
 
-        let bytes = text.into_bytes();
+        self.commit_validated_bytes(text.into_bytes(), updated)
+    }
+
+    /// Shared future typed-editor transaction. The caller must have prepared
+    /// an explicit changed candidate against this snapshot; validate exact
+    /// bytes again and retain the same optimistic atomic/no-clobber behavior.
+    fn commit_validated_bytes(&mut self, bytes:Vec<u8>, updated:Config)->Result<(),ConfigError>{
+        if bytes.len() as u64>MAX_CONFIG_BYTES{
+            return Err(error("Edited configuration exceeds the 1 MiB settings limit"));
+        }
+        let source=std::str::from_utf8(&bytes).map_err(|_|error("Settings editor requires UTF-8 TOML"))?;
+        if Config::from_toml(source)?!=updated{
+            return Err(error("Edited configuration candidate is no longer valid"));
+        }
+        self.ensure_unchanged()?;
         let parent = self.path.parent().ok_or_else(|| error("Configuration has no parent directory"))?;
         fs::create_dir_all(parent).map_err(|e| io_error("cannot create configuration directory", parent, e))?;
         let mut temp = tempfile::Builder::new().prefix(".hoek-config-").tempfile_in(parent)
@@ -856,3 +870,9 @@ mod launcher_text_scale_settings_tests {
 #[path = "hotkey_editor.rs"]
 mod hotkey_editor;
 pub use hotkey_editor::{HotkeyEdit, HotkeyEditor, HotkeyPreview, HotkeyRow};
+
+// Future 2.x named-width selection is a separate typed, preview-first
+// editor. It never writes an active runtime layout or per-monitor rules.
+#[path = "layout_width_editor.rs"]
+mod layout_width_editor;
+pub use layout_width_editor::{LayoutWidthEditor, LayoutWidthOption, LayoutWidthPreview, LayoutWidthSelection};

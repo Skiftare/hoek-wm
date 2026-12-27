@@ -4,6 +4,8 @@
 mod settings_ui;
 #[path = "hotkeys_ui.rs"]
 mod hotkeys_ui;
+#[path = "overview_entry.rs"]
+mod overview_entry;
 use std::{
     env, ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -38,6 +40,7 @@ const ID_GUIDE:i32=211;
 const ID_HINT:i32=212;
 const ID_SETTINGS:i32=213;
 const ID_HOTKEYS:i32=214;
+const ID_OVERVIEW:i32=215;
 const NO_CONSOLE:u32=0x08000000; // CREATE_NO_WINDOW
 
 fn wide(s:impl AsRef<OsStr>)->Vec<u16>{
@@ -417,7 +420,8 @@ unsafe fn layout(h:HWND){
     };
     move_row(&[ID_STATUS],y,dip(80,dpi));y+=dip(84,dpi);
     move_row(&[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER],y,button);y+=button+gap;
-    move_row(&[ID_SETTINGS,ID_HOTKEYS,ID_CONFIG,ID_DOCS,ID_REFRESH],y,button);y+=button+gap;
+    move_row(&[ID_SETTINGS,ID_HOTKEYS,ID_CONFIG],y,button);y+=button+gap;
+    move_row(&[ID_OVERVIEW,ID_DOCS,ID_REFRESH],y,button);y+=button+gap;
     let update_h=dip(48,dpi);
     move_row(&[ID_UPDATE_STATUS],y,update_h);y+=update_h;
     move_row(&[ID_CHECK,ID_INSTALL],y,button);y+=button+gap;
@@ -434,7 +438,7 @@ unsafe fn font(h:HWND)->Font{
         CreateFontIndirectW(&metrics.lfMessageFont)
     }else{null_mut()};
     let use_font=if f.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{f};
-    for id in ID_STATUS..=ID_HOTKEYS{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
+    for id in ID_STATUS..=ID_OVERVIEW{let c=GetDlgItem(h,id);if !c.is_null(){SendMessageW(c,WM_SETFONT,use_font as WPARAM,1);}}
     Font(f)
 }
 unsafe extern "system" fn wnd(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -490,6 +494,7 @@ unsafe fn show(h:HWND,status:Status,pending:bool,valid:bool,update:&UpdateState)
     enable(h,ID_REFRESH,!update.busy);
     enable(h,ID_SETTINGS,!update.busy && !pending);
     enable(h,ID_HOTKEYS,!update.busy && !pending);
+    enable(h,ID_OVERVIEW,!update.busy && !pending);
     enable(h,ID_CHECK,free && update.trusted);
     // Maintenance coordinator is not integrated; no install action exists.
     enable(h,ID_INSTALL,false);
@@ -533,14 +538,15 @@ pub fn run()->Result<(),String>{
         let mut current_font;
         let _window=Window(h);
         let dpi=GetDpiForWindow(h).max(96);
-        let w=dip(670,dpi).min(r.right-r.left);let height=dip(640,dpi).min(r.bottom-r.top);
+        let w=dip(670,dpi).min(r.right-r.left);let height=dip(686,dpi).min(r.bottom-r.top);
         SetWindowPos(h,null_mut(),r.left+(r.right-r.left-w)/2,r.top+(r.bottom-r.top-height)/2,w,height,SWP_NOZORDER|SWP_NOACTIVATE);
         let square=1i32;
         DwmSetWindowAttribute(h,33,(&square as *const i32).cast(),4);
         if !high_contrast(){DwmSetWindowAttribute(h,20,(&square as *const i32).cast(),4);}
         control(h,ID_STATUS,"STATIC","Hoek",0)?;
         for (id,label) in [(ID_ACTIVATE,"Activate"),(ID_DEACTIVATE,"Deactivate"),(ID_RECOVER,"Recover"),
-            (ID_SETTINGS,"Settings…"),(ID_HOTKEYS,"Hotkeys…"),(ID_CONFIG,"Open config"),(ID_DOCS,"Read guide"),(ID_REFRESH,"Refresh")]{
+            (ID_SETTINGS,"Settings…"),(ID_HOTKEYS,"Hotkeys…"),(ID_CONFIG,"Open config"),
+            (ID_OVERVIEW,"Overview…"),(ID_DOCS,"Read guide"),(ID_REFRESH,"Refresh")]{
             control(h,id,"BUTTON",label,WS_TABSTOP|BS_PUSHBUTTON as u32)?;
         }
         control(h,ID_UPDATE_STATUS,"STATIC","Updates disabled",0)?;
@@ -553,18 +559,28 @@ pub fn run()->Result<(),String>{
         SetWindowTextW(hotkeys,wide(guide).as_ptr());
         let mut update=UpdateState::new();update.start(&exe,UpdateAction::Trust);
         let mut pending:Option<Pending>=None;
+        // Linked renderer is dormant; no geometry source call at startup.
+        let mut overview=overview_entry::OverviewController::new();
         show(h,session_status(&exe),false,valid,&update);
         ShowWindow(h,SW_SHOW);SetForegroundWindow(h);
         SetFocus(GetDlgItem(h,if valid && session_status(&exe)==Status::Inactive{ID_ACTIVATE}else{ID_CONFIG}));
         if SetTimer(h,1,700,None)==0{return Err("Cannot monitor Hoek session status".into());}
-        let tabs=[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER,ID_SETTINGS,ID_HOTKEYS,ID_CONFIG,ID_DOCS,ID_REFRESH,ID_CHECK,ID_INSTALL,ID_GUIDE];
+        let tabs=[ID_ACTIVATE,ID_DEACTIVATE,ID_RECOVER,ID_SETTINGS,ID_HOTKEYS,ID_CONFIG,ID_OVERVIEW,ID_DOCS,ID_REFRESH,ID_CHECK,ID_INSTALL,ID_GUIDE];
         let mut last_active=matches!(session_status(&exe),Status::Active{..});
         let mut msg:MSG=std::mem::zeroed();
         loop{
             let next=GetMessageW(&mut msg,null_mut(),0,0);
             if next<0{return Err("Hub message loop failed".into());}
             if next==0{return Ok(());}
-            let key=if msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
+            // Modeless overview handles only its own HWND first; a failed
+            // host is dropped. Never treat its Escape/Tab/Return as hub input.
+            match overview.handle_message(&msg){
+                Ok(true)=>continue,
+                Ok(false)=>{},
+                Err(e)=>{set_text(h,ID_HINT,&e);continue;}
+            }
+            let hub_input=msg.hwnd==h || IsChild(h,msg.hwnd)!=0;
+            let key=if hub_input && msg.message==WM_KEYDOWN{msg.wParam as u16}else{0};
             if key==VK_ESCAPE{DestroyWindow(h);continue;}
             if key==VK_TAB{
                 let focus=GetFocus();let idx=tabs.iter().position(|&id|GetDlgItem(h,id)==focus).unwrap_or(0);
@@ -582,6 +598,8 @@ pub fn run()->Result<(),String>{
             }
             if msg.hwnd==h && msg.message==WM_TIMER && msg.wParam==1{
                 let status=session_status(&exe);
+                // Scalar status only revokes presentation; no geometry query.
+                overview.observe_session(status);
                 let active=matches!(status,Status::Active{..});
                 if active!=last_active{
                     last_active=active;
@@ -621,6 +639,7 @@ pub fn run()->Result<(),String>{
                 };
                 if let Some(action)=action{
                     if pending.is_none()&&!update.busy{
+                        overview.close();
                         match launch(&exe,explicit.as_deref(),action){
                             Ok(child)=>{pending=Some(Pending{action,child,since:Instant::now()});set_text(h,ID_HINT,"Hoek command in progress…");}
                             Err(e)=>set_text(h,ID_HINT,&e),
@@ -648,6 +667,11 @@ pub fn run()->Result<(),String>{
                             Ok(false)=>{},
                             Err(e)=>set_text(h,ID_HINT,&e),
                         }
+                    }
+                    ID_OVERVIEW if pending.is_none() && !update.busy=>{
+                        // Explicit entry only. Never infer geometry from the
+                        // scalar controller status or open fake cards.
+                        if let Err(e)=overview.open_explicit(h,&exe){set_text(h,ID_HINT,&e);}
                     }
                     ID_CONFIG=>if let Err(e)=make_config(&exe,explicit.as_deref()).and_then(|path|local_open(h,&path)){set_text(h,ID_HINT,&e);}else{
                         set_text(h,ID_HINT,"Save config changes, then Refresh. Changes apply on next activation.");
