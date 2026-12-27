@@ -27,11 +27,14 @@ jobs:
           set -euo pipefail
           temp_dir="$(mktemp -d)"
           trap 'rm -rf -- "$temp_dir"' EXIT
-          for name in maintenance_policy module_manifest protocol_model wire_frame overview_model; do
+          for name in maintenance_policy module_manifest protocol_model wire_frame; do
             echo "Testing standalone $name"
             rustup run 1.100.1 rustc --edition=2021 --test "prototypes/standalone/$name.rs" -o "$temp_dir/$name-tests"
             "$temp_dir/$name-tests"
           done
+          echo "Testing overview model and view together"
+          rustup run 1.100.1 rustc --edition=2021 --test prototypes/standalone/overview_harness.rs -o "$temp_dir/overview-tests"
+          "$temp_dir/overview-tests"
       - name: Validate pure MSI authoring inventory
         shell: bash
         working-directory: installer/msi-prototype

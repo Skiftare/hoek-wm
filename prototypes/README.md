@@ -11,8 +11,10 @@ v4.2.2 (pinned commit
 [11bd71901bbe5b1630ceea73d27597364c9af683](https://github.com/actions/checkout/commit/11bd71901bbe5b1630ceea73d27597364c9af683)),
 with credentials persistence and submodules disabled. The Rust compiler is
 pinned to 1.100.1, the previously verified 0.1.6 QA toolchain version.
-Each named source file is compiled with `rustc --edition=2021 --test` in a
-temporary output directory and its standalone pure test binary is executed.
+Each named standalone test target is compiled with `rustc --edition=2021 --test`
+in a temporary output directory and its pure test binary is executed.
+The overview harness compiles the model and view together, without linking the
+native panel or core crate.
 The Python inventory tests use only the standard library. No application
 code is executed against Windows, no installer or package is built, no
 dependency graph is fetched for these models, and no artifacts or releases
@@ -32,6 +34,9 @@ branches and do not merge the branch-only skip change as a release policy.
 - `standalone/wire_frame.rs`: pure framing rules; no live IPC transport.
 - `standalone/overview_model.rs`: pure overview geometry/selection model;
   no UI, accessibility interaction, capture, or HWND manipulation.
+- `standalone/overview_view.rs` and `overview_harness.rs`: pure overview view
+  geometry, hit targets and selection against the exact standalone model; no
+  native renderer, screenshots, window capture, input hooks or desktop changes.
 - [MSI inventory prototype](../installer/msi-prototype/README.md): pure
   source inventory only, no MSI/WiX executable.
 
