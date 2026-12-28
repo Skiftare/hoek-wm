@@ -212,12 +212,13 @@ fn keyboard_label(requested:usize,effective:usize,hook:usize)->String {
     }
     text
 }
-/// Controller-reported effective state, not the next session's preference.
+/// The controller publishes this only after session startup. A mode report
+/// does not observe live Explorer visibility or a later Settings change.
 fn taskbar_label(mode:usize)->&'static str {
     match mode {
-        1=>"Native taskbar unchanged",
-        2=>"Native taskbar auto-hidden (hover to reveal)",
-        3=>"Native taskbar hidden by Hoek",
+        1=>"Native taskbar left unchanged at activation",
+        2=>"Native auto-hide at activation (hover can reveal)",
+        3=>"Native taskbar verified hidden at activation (not live)",
         _=>"Native taskbar state not reported",
     }
 }
@@ -871,11 +872,11 @@ mod tests{
         assert_eq!(reported_hotkey_bit("workspace-0"),None);
         assert_eq!(reported_hotkey_bit("quit"),None);
     }
-    #[test]fn effective_taskbar_state_labels(){
+    #[test]fn taskbar_report_labels_activation_not_live_visibility(){
         assert_eq!(taskbar_label(0),"Native taskbar state not reported");
-        assert_eq!(taskbar_label(1),"Native taskbar unchanged");
-        assert_eq!(taskbar_label(2),"Native taskbar auto-hidden (hover to reveal)");
-        assert_eq!(taskbar_label(3),"Native taskbar hidden by Hoek");
+        assert_eq!(taskbar_label(1),"Native taskbar left unchanged at activation");
+        assert_eq!(taskbar_label(2),"Native auto-hide at activation (hover can reveal)");
+        assert_eq!(taskbar_label(3),"Native taskbar verified hidden at activation (not live)");
         assert_eq!(taskbar_label(42),"Native taskbar state not reported");
     }
     #[test]fn native_desktop_and_keyboard_status(){

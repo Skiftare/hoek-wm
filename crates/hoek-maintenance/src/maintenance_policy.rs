@@ -55,6 +55,11 @@ pub struct ProcessIdentity {
 }
 impl ProcessIdentity {
     fn valid(self) -> bool { self.pid != 0 && self.session != 0 && self.creation_100ns != 0 }
+    /// Validate independent kernel process/session evidence against the
+    /// session of its actual token. Not image authentication or a lease.
+    pub(crate) fn matches_token_session(self, token_session:u32) -> bool {
+        self.valid() && self.session==token_session
+    }
 }
 
 /// Nonzero operation identifier is correlation, not an authorization secret.
@@ -573,6 +578,18 @@ mod tests {
         let ev=Evidence{key:InstallKey{directory:[99;32],..key()},..evidence()};
         assert_eq!(Gate::Idle.begin_maintenance(plan(),lease(9),Consent::Explicit,ev),
             Err(Block::IdentityMismatch));
+    }
+    #[test] fn process_instance_requires_matching_nonzero_kernel_and_token_sessions() {
+        let owner=ProcessIdentity{pid:42,session:3,creation_100ns:0x1234_5678_9abc_def0};
+        assert!(owner.matches_token_session(3));
+        assert!(!owner.matches_token_session(4));
+        for invalid in [
+            ProcessIdentity{pid:0,..owner},
+            ProcessIdentity{session:0,..owner},
+            ProcessIdentity{creation_100ns:0,..owner},
+        ] {
+            assert!(!invalid.matches_token_session(invalid.session));
+        }
     }
     #[test] fn starting_process_must_be_only_exact_candidate() {
         assert_eq!(Gate::Idle.reserve_runtime(key(),release(1),lease(9),evidence()),

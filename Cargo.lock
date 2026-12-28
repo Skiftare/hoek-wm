@@ -339,7 +339,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hoek-config"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "serde",
  "tempfile",
@@ -349,11 +349,11 @@ dependencies = [
 
 [[package]]
 name = "hoek-core"
-version = "0.5.4"
+version = "0.5.5"
 
 [[package]]
 name = "hoek-launcher"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "hoek-config",
  "hoek-core",
@@ -364,11 +364,11 @@ dependencies = [
 
 [[package]]
 name = "hoek-maintenance"
-version = "0.5.4"
+version = "0.5.5"
 
 [[package]]
 name = "hoek-panel"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "hoek-config",
  "hoek-core",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "hoek-update"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "ed25519-dalek",
  "reqwest",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "hoek-wm"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "hoek-config",
  "hoek-core",

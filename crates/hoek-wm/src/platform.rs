@@ -185,7 +185,7 @@ pub fn eligible(id: Id) -> bool {
         {
             return false;
         }
-        !cloaked(id)
+        cloaked(id)==Some(false)
             && !fullscreen(id, mon(id))
             && bounds(id).is_some_and(|r| r.width > 0 && r.height > 0)
     }
@@ -200,8 +200,9 @@ pub fn get_attr(id: Id, attr: u32) -> Option<u32> {
 pub fn set_attr(id: Id, attr: u32, val: u32) -> bool {
     unsafe { DwmSetWindowAttribute(hwnd(id), attr, (&val as *const u32).cast::<c_void>(), 4) >= 0 }
 }
-pub fn cloaked(id: Id) -> bool {
-    get_attr(id, 14).is_some_and(|v| v != 0)
+/// A failed DWM read is not proof the window is uncloaked.
+pub fn cloaked(id: Id) -> Option<bool> {
+    get_attr(id, 14).map(|v| v != 0)
 }
 pub const CORNER: u32 = 33; // Windows 11 corner preference; Win10 returns E_INVALIDARG.
 pub fn corner(radius: u8) -> u32 {

@@ -316,7 +316,7 @@ impl Manager {
     }
     fn set_corner(&mut self, id: Id)->bool {
         if let Some(w) = self.managed.get_mut(&id) {
-            if !w.claimed || !on_current(&self.desktops,self.current,id){return false}
+            if !w.claimed || !on_current(&self.desktops,self.current,id)||!os::visible(id)||os::cloaked(id)!=Some(false){return false}
             if w.original_corner.is_some(){return true}
             let want=os::corner(self.cfg.appearance.radius_px);
             if let Some(prev)=os::get_attr(id,os::CORNER) {
@@ -324,7 +324,7 @@ impl Manager {
                     if let Err(e)=self.journal.record_corner(id,prev,want){
                         eprintln!("hoek-wm: corner journal failed: {e}");return false
                     }
-                    if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id){return false}
+                    if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id)||os::cloaked(id)!=Some(false){return false}
                     w.original_corner=Some(prev);
                     os::set_attr(id,os::CORNER,want);
                 }
@@ -332,7 +332,7 @@ impl Manager {
         }
         true
     }
-    fn restore_target(id: Id, w: &Managed) -> Option<WINDOWPLACEMENT> {
+    fn restore_target(id: Id, w: &Managed, cloaked:Option<bool>) -> Result<Option<WINDOWPLACEMENT>,()> {
         use crate::restore::{policy, Policy};
         let external_full = !os::iconic(id)
             && !os::zoomed(id)
@@ -345,17 +345,19 @@ impl Manager {
             || matches!(w.delivery.wanted,Some(Target::Tile(r)) if os::matches_frame(id,r));
         let changed_after_ack=w.moved && !w.parked && !w.delivery.pending() && !w.uncertain_geometry
             && !os::iconic(id) && !os::zoomed(id) && !live_owned;
-        if changed_after_ack{return None}
+        if changed_after_ack{return if cloaked.is_none(){Err(())}else{Ok(None)};}
         match policy(
             w.moved,
             w.parked,
-            os::visible(id) && !os::cloaked(id),
+            os::visible(id),
+            cloaked,
             external_full,
             os::zoomed(id),
         ) {
-            Policy::Leave => None,
-            Policy::OriginalNormal => Some(os::restoration(id, &w.original, false)),
-            Policy::PreserveCurrent => Some(os::restoration(id, &w.original, true)),
+            Policy::Leave => Ok(None),
+            Policy::Defer => Err(()),
+            Policy::OriginalNormal => Ok(Some(os::restoration(id, &w.original, false))),
+            Policy::PreserveCurrent => Ok(Some(os::restoration(id, &w.original, true))),
         }
     }
     fn clear_restoration(w: &mut Managed) {
@@ -385,6 +387,10 @@ impl Manager {
             }
             let membership=self.desktops.window(id).ok();
             let attempted=w.moved||w.issued_rect.is_some()||w.delivery.pending()||w.uncertain_geometry;
+            let cloaked=os::cloaked(id);
+            if (attempted||w.parked||w.original_corner.is_some()) && cloaked.is_none(){
+                unresolved+=1;continue;
+            }
             let currently_owned=membership.as_ref().is_some_and(|d|d.on_current&&self.current==Some(d.id))&&on_current(&self.desktops,self.current,id);
             let target=if currently_owned {
                 // User-minimized/maximized windows must not be shown/restored
@@ -399,7 +405,7 @@ impl Manager {
                 if attempted&&!w.parked&&os::exact_frame_bounds(id).is_none(){
                     unresolved+=1;continue;
                 }
-                let p=Self::restore_target(id,w);
+                let Ok(p)=Self::restore_target(id,w,cloaked) else{unresolved+=1;continue;};
                 if p.is_none()&&(w.parked||w.delivery.pending()){
                     unresolved+=1;continue;
                 }
@@ -414,7 +420,7 @@ impl Manager {
                         || w.issued_rect.is_some_and(|r|crate::frame::matches(r,frame)))
                 }else{None};
                 match desktop_policy::inactive_restore(
-                    attempted,w.parked,inactive.is_some(),os::visible(id)&&os::cloaked(id)&&!os::iconic(id)&&!os::zoomed(id),
+                    attempted,w.parked,inactive.is_some(),os::visible(id)&&cloaked==Some(true)&&!os::iconic(id)&&!os::zoomed(id),
                     owned_frame,w.delivery.pending()||w.uncertain_geometry,w.original_outer.is_some()
                 ){
                     InactiveRestore::Leave=>None,
@@ -440,7 +446,7 @@ impl Manager {
         // Recheck identity AND desktop immediately before each compensation.
         // Another native desktop switch during teardown cannot expose a window.
         for (id,placement,corner) in &mut jobs{
-            if self.journal.owns(*id)!=Some(true){continue}
+            if self.journal.owns(*id)!=Some(true)||os::cloaked(*id).is_none(){continue}
             if let Some(value)=corner{
                 if os::get_attr(*id,os::CORNER)==Some(expected_corner){os::set_attr(*id,os::CORNER,*value);}
             }
@@ -452,7 +458,7 @@ impl Manager {
                         // The live show state may have changed since collecting.
                         // Only Hoek-owned parked requests may unminimize.
                         let Some(w)=self.managed.get(id)else{continue};
-                        if w.uncertain_geometry||os::zoomed(*id)||!os::visible(*id)||os::cloaked(*id){continue;}
+                        if w.uncertain_geometry||os::zoomed(*id)||!os::visible(*id)||os::cloaked(*id)!=Some(false){continue;}
                         let live_ok=if w.parked&&os::iconic(*id){
                             w.park_observed&&!w.park_crossed_desktop
                         }else if !os::iconic(*id){
@@ -464,7 +470,7 @@ impl Manager {
                             // A user could have resized/moved the same HWND
                             // while earlier jobs ran. Recompute target from
                             // current show state and recheck actual desktop.
-                            if let Some(fresh)=Self::restore_target(*id,w){
+                            if let Ok(Some(fresh))=Self::restore_target(*id,w,os::cloaked(*id)){
                                 if self.journal.owns(*id)==Some(true)&&on_current(&self.desktops,Some(*desktop),*id){
                                     *placement=fresh;
                                     os::restore(*id,placement);
@@ -474,7 +480,7 @@ impl Manager {
                     }
                     GeometryRestore::Inactive{outer,desktop} if membership.as_ref().is_some_and(|d|!d.on_current&&d.id==*desktop)
                         && self.desktops.current_id().is_ok_and(|d|d!=*desktop)
-                        && os::visible(*id)&&os::cloaked(*id)&&!os::iconic(*id)&&!os::zoomed(*id)=>{
+                        && os::visible(*id)&&os::cloaked(*id)==Some(true)&&!os::iconic(*id)&&!os::zoomed(*id)=>{
                         // Recheck exact owned frame after all previous jobs.
                         if self.managed.get(id).is_some_and(|w|os::exact_frame_bounds(*id).is_some_and(|frame|
                             w.last_rect.is_some_and(|r|crate::frame::matches(r,frame))
@@ -494,16 +500,19 @@ impl Manager {
                 Some(false)=>{complete.push(*id);false},
                 None=>true,
                 Some(true)=>{
+                    let cloaked=os::cloaked(*id);
                     let geometry=p.as_ref().is_none_or(|p|{
                         let membership=backend.window(*id).ok();
                         match p{
-                            GeometryRestore::Current{placement,desktop}=>membership.as_ref().is_some_and(|d|d.id==*desktop)
-                                && os::restored(*id,placement),
-                            GeometryRestore::Inactive{outer,desktop}=>membership.as_ref().is_some_and(|d|d.id==*desktop&&(d.on_current||os::cloaked(*id)))
+                            GeometryRestore::Current{placement,desktop}=>membership.as_ref().is_some_and(|d|d.id==*desktop
+                                && cloaked==Some(!d.on_current))
+                                && os::visible(*id)&&os::restored(*id,placement),
+                            GeometryRestore::Inactive{outer,desktop}=>membership.as_ref().is_some_and(|d|d.id==*desktop
+                                && cloaked==Some(!d.on_current))
                                 && !os::iconic(*id)&&!os::zoomed(*id)&&os::visible(*id)&&os::bounds(*id)==Some(*outer),
                         }
                     });
-                    let done=geometry && c.is_none_or(|original|os::get_attr(*id,os::CORNER).is_some_and(|actual|actual==original || actual!=expected_corner));
+                    let done=geometry && cloaked.is_some() && c.is_none_or(|original|os::get_attr(*id,os::CORNER).is_some_and(|actual|actual==original || actual!=expected_corner));
                     if done{complete.push(*id);}!done
                 }
             });
@@ -631,9 +640,10 @@ impl Manager {
             // still-visible managed nonfloating tile on the SAME native GUID.
             // A minimized window found when returning to another native
             // desktop is never treated as a fresh user minimize to recover.
+            let cloaked=os::cloaked(id);
             w.recover_minimize=self.cfg.layout.prevent_minimize&&before_desktop==Some(current)&&was_current
-                &&!changed_desktop&&w.in_layout&&!w.floating&&!w.parked&&iconic&&os::visible(id)&&!os::cloaked(id);
-            let suspended=!os::visible(id)||os::cloaked(id)||os::zoomed(id)
+                &&!changed_desktop&&w.in_layout&&!w.floating&&!w.parked&&iconic&&os::visible(id)&&cloaked==Some(false);
+            let suspended=!os::visible(id)||cloaked!=Some(false)||os::zoomed(id)
                 ||(!w.parked&&iconic&&!w.recover_minimize)||(!iconic&&os::fullscreen(id,w.desk.0)&&!ours);
             w.suspended=suspended;
             if suspended{
@@ -658,7 +668,7 @@ impl Manager {
             if let Some(w)=self.managed.get(&fg).filter(|w|w.desktop_current&&w.desk.1==current){
                 let desk=w.desk;
                 if w.floating{self.monitor=os::mon(fg);}
-                else if !w.suspended&&!os::iconic(fg)&&os::visible(fg)&&!os::cloaked(fg)
+                else if !w.suspended&&!os::iconic(fg)&&os::visible(fg)&&os::cloaked(fg)==Some(false)
                     &&(!w.parked||(w.park_observed&&foreground_event)){
                     self.monitor=desk.0;
                     self.managed.get_mut(&fg).unwrap().park_observed=false;
@@ -694,7 +704,7 @@ impl Manager {
                 let Some(w)=self.managed.get_mut(&id)else{continue};
                 if !w.claimed||!w.desktop_current||w.pending_move.is_some()||w.desk!=desk||
                     self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id)||
-                    !os::visible(id)||os::cloaked(id)||os::zoomed(id){continue;}
+                    !os::visible(id)||os::cloaked(id)!=Some(false)||os::zoomed(id){continue;}
                 let r=p.rect;let iconic=os::iconic(id);
                 let target=if p.visible&&fits(r,area){Target::Tile(r)}else{Target::Park};
                 match target{
@@ -712,7 +722,7 @@ impl Manager {
                                 // Journal sync can take time; recheck documented
                                 // current membership and ownership immediately
                                 // before posting the minimize.
-                                if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id)||!os::visible(id)||os::cloaked(id)||os::zoomed(id)||(!w.parked&&os::iconic(id)){
+                                if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id)||!os::visible(id)||os::cloaked(id)!=Some(false)||os::zoomed(id)||(!w.parked&&os::iconic(id)){
                                     if first&&self.journal.record_park(id,false).is_err(){failed.push(id);}
                                     w.delivery.reset();w.desktop_current=false;
                                     continue;
@@ -745,18 +755,19 @@ impl Manager {
                             }
                             Step::Send=>{
                                 if let Err(e)=self.journal.record_tile(id,rect){eprintln!("hoek-wm: tile journal failed: {e}");failed.push(id);continue;}
-                                if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id){
+                                if self.journal.owns(id)!=Some(true)||!on_current(&self.desktops,self.current,id)||!os::visible(id)||os::cloaked(id)!=Some(false){
                                     w.uncertain_geometry=true;w.delivery.reset();w.desktop_current=false;continue;
                                 }
                                 if w.parked { w.unpark_wait=Some(now+Duration::from_millis(125)); }
                                 if ((w.parked&&(os::iconic(id)||reversing))||(w.recover_minimize&&os::iconic(id)))
-                                    &&!os::zoomed(id)&&!os::cloaked(id)&&on_current(&self.desktops,self.current,id){
+                                    &&!os::zoomed(id)&&os::cloaked(id)==Some(false)&&on_current(&self.desktops,self.current,id){
                                     // Own off-camera minimize, or a fresh
                                     // active-owned tile minimize explicitly
                                     // opted out by prevent_minimize.
                                     os::unpark(id);
                                 }
-                                if !os::iconic(id)&&!os::zoomed(id)&&self.journal.owns(id)==Some(true)&&on_current(&self.desktops,self.current,id){
+                                if !os::iconic(id)&&!os::zoomed(id)&&os::visible(id)&&os::cloaked(id)==Some(false)
+                                    &&self.journal.owns(id)==Some(true)&&on_current(&self.desktops,self.current,id){
                                     w.issued_rect=Some(rect);
                                     if os::position(id,rect){w.moved=true;}
                                 }
@@ -802,7 +813,7 @@ impl Manager {
             return;
         }
         match f.delivery.advance(f.id, false, now) {
-            Step::Send => if self.journal.owns(f.id)==Some(true)&&on_current(&self.desktops,self.current,f.id){os::activate(f.id);}else{self.focus=None;},
+            Step::Send => if self.journal.owns(f.id)==Some(true)&&on_current(&self.desktops,self.current,f.id)&&os::visible(f.id)&&os::cloaked(f.id)==Some(false){os::activate(f.id);}else{self.focus=None;},
             Step::GiveUp => self.focus = None,
             _ => {}
         }

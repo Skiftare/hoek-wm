@@ -2,7 +2,7 @@
 //! No Journal writer, MoveFileEx, installer, process control, random staging,
 //! registry, service or shell mutation APIs exist in this module.
 use super::Observed;
-use crate::maintenance_policy::{Gate,Id,Phase};
+use crate::maintenance_policy::{Gate,Id,Phase,ProcessIdentity};
 use crate::record::{decode_for_status,Error,Result,LOCK_NAME,RECORD_NAME,MAX_RECORD};
 use std::{
     ffi::{c_void,OsString},fs::{self,File,OpenOptions},
@@ -41,6 +41,10 @@ struct ByHandleFileInformation{
 #[link(name="kernel32")]
 extern "system"{
     fn GetCurrentProcess()->Handle;
+    fn GetProcessId(process:Handle)->u32;
+    fn ProcessIdToSessionId(pid:u32,session:*mut u32)->Bool;
+    fn GetProcessTimes(process:Handle,created:*mut FileTime,exited:*mut FileTime,
+        kernel:*mut FileTime,user:*mut FileTime)->Bool;
     fn GetCurrentThread()->Handle;
     fn CloseHandle(handle:Handle)->Bool;
     fn GetDriveTypeW(root:*const u16)->u32;
@@ -69,6 +73,14 @@ extern "system" {
     fn BCryptCloseAlgorithmProvider(handle:Handle,flags:u32)->i32;
 }
 struct Token(Handle);
+impl Token {
+    fn session(&self)->Result<u32>{
+        let mut session=0u32;let mut returned=0u32;
+        if unsafe{GetTokenInformation(self.0,TOKEN_SESSION_ID,&mut session as *mut u32 as Handle,4,&mut returned)}==0
+            || returned!=4{return Err(Error::UserContextUnverified);}
+        Ok(session)
+    }
+}
 impl Drop for Token{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
 struct Descriptor(Handle);
 impl Drop for Descriptor{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
@@ -95,6 +107,29 @@ fn sha256(bytes:&[u8])->Result<[u8;32]> {
     }
     Ok(out)
 }
+/// Read the running process instance from its kernel handle, independently
+/// of token session claims. A pseudo-handle is sufficient for our own live
+/// process; this deliberately cannot authenticate an arbitrary peer PID.
+fn current_process_identity()->Result<ProcessIdentity> {
+    let process=unsafe{GetCurrentProcess()};
+    let pid=unsafe{GetProcessId(process)};
+    let mut session=0u32;
+    let (mut created,mut exited,mut kernel,mut user):(FileTime,FileTime,FileTime,FileTime)=
+        unsafe{(zeroed(),zeroed(),zeroed(),zeroed())};
+    if pid==0 || unsafe{ProcessIdToSessionId(pid,&mut session)}==0
+        || unsafe{GetProcessTimes(process,&mut created,&mut exited,&mut kernel,&mut user)}==0 {
+        return Err(Error::UserContextUnverified);
+    }
+    let creation_100ns=(u64::from(created.hi)<<32)|u64::from(created.lo);
+    Ok(ProcessIdentity{pid,session,creation_100ns})
+}
+
+fn verified_current_process(token_session:u32)->Result<ProcessIdentity>{
+    let identity=current_process_identity()?;
+    if !identity.matches_token_session(token_session){return Err(Error::UserContextUnverified);}
+    Ok(identity)
+}
+
 /// Keep the aligned token information buffer for its SID pointer lifetime.
 struct User { storage:Vec<usize>,sid_offset:usize,scope:Id }
 impl User {
@@ -114,11 +149,13 @@ impl User {
             return Err(Error::UserContextUnverified);
         }
         let token=Token(token);
-        let mut elevated=0u32;let mut session=0u32;let mut returned=0;
+        let mut elevated=0u32;let mut returned=0;
         if unsafe{GetTokenInformation(token.0,TOKEN_ELEVATION,&mut elevated as *mut u32 as Handle,4,&mut returned)}==0
             || returned!=4 || elevated!=0 {return Err(Error::UserContextUnverified);}
-        if unsafe{GetTokenInformation(token.0,TOKEN_SESSION_ID,&mut session as *mut u32 as Handle,4,&mut returned)}==0
-            || returned!=4 || session==0{return Err(Error::UserContextUnverified);}
+        let session=token.session()?;
+        // Never accept a token's session alone. Read the actual process
+        // instance before profile/lock inspection; no reservation is made.
+        verified_current_process(session)?;
         let mut needed=0;
         if unsafe{GetTokenInformation(token.0,TOKEN_USER,null_mut(),0,&mut needed)}!=0
             || io::Error::last_os_error().raw_os_error()!=Some(ERROR_INSUFFICIENT_BUFFER)
@@ -335,4 +372,29 @@ pub(crate) fn observe()->Result<Observed>{
     if let Probe::Free(f)=&lock{let _=f;}
     drop(lock);drop(owner);drop(dir);drop(dirs);
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test] fn kernel_process_instance_is_stable_and_wrong_session_is_denied(){
+        // Read only the test process. No profile, filesystem, shell or
+        // installer operations; safe even on session-0 Windows CI runners.
+        let first=current_process_identity().unwrap();
+        assert_eq!(first.pid,std::process::id());
+        assert_ne!(first.creation_100ns,0);
+        assert_eq!(current_process_identity().unwrap(),first);
+        let mut raw=null_mut();
+        assert_ne!(unsafe{OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut raw)},0);
+        assert!(!raw.is_null());
+        let token=Token(raw);
+        let token_session=token.session().unwrap();
+        assert_eq!(token_session,first.session);
+        assert_eq!(verified_current_process(token_session^1),Err(Error::UserContextUnverified));
+        if token_session==0 {
+            assert_eq!(verified_current_process(0),Err(Error::UserContextUnverified));
+        } else {
+            assert_eq!(verified_current_process(first.session),Ok(first));
+        }
+    }
 }

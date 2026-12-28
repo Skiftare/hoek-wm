@@ -368,7 +368,7 @@ mod native {
             frame:if r.has_geometry(){os::exact_frame_bounds(id)}else{None},
             iconic:os::iconic(id),zoomed:os::zoomed(id),visible:os::visible(id),
             // Unknown is not false: fail closed on a failed DWM query.
-            cloaked:os::get_attr(id,14).map(|v|v!=0),
+            cloaked:os::cloaked(id),
             corner:if r.has_corner(){os::get_attr(id,os::CORNER)}else{None},
         }
     }
