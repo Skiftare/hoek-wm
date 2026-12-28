@@ -39,6 +39,9 @@ unexecuted on this source-only branch. Use those exact case definitions with
 [native desktop limitations](NATIVE_DESKTOPS.md) and the
 [maintenance/servicing design](INTEGRATION_GATES_0_3.md).
 This matrix consolidates **required evidence**, not permission to run tests.
+For a local source-built candidate (not a package), see the separate
+[manual VM lab evidence route](LOCAL_TEST_CANDIDATE.md). It retains the
+independent review and security prerequisites; package preflight is unchanged.
 
 | Gate | Pass condition | Status |
 | --- | --- | --- |

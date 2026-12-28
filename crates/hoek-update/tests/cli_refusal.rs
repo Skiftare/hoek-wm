@@ -6,20 +6,35 @@ use std::{
     ffi::OsString,
     path::PathBuf,
     process::{self, Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const BLOCKED: &str = "Hoek update: Maintenance coordinator not integrated; update launch unavailable. Use check for signed release information.";
 const MISSING: &str = "Hoek update: No trusted update configuration; updater disabled";
 
+static NEXT_PROFILE: AtomicUsize = AtomicUsize::new(0);
+
 struct MissingProfile(PathBuf);
 impl MissingProfile {
     fn new() -> Self {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let path = env::temp_dir().join(format!("hoek-cli-refusal-{}-{nonce}", process::id()));
-        // Creation must succeed without reusing an existing profile.
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self::with_nonce(nonce)
+    }
+
+    fn with_nonce(nonce: u128) -> Self {
+        // Windows clock resolution can give parallel tests the same nonce.
+        // Reserve each directory atomically; never reuse an existing profile.
+        for _ in 0..128 {
+            let id = NEXT_PROFILE.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("hoek-cli-refusal-{}-{nonce}-{id}", process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create synthetic profile {}: {err}", path.display()),
+            }
+        }
+        panic!("could not reserve a unique synthetic profile directory");
     }
 
     fn missing_path(&self) -> OsString {
@@ -67,6 +82,16 @@ fn assert_refusal(output: Output, diagnostic: &str) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stderr).trim_end(), diagnostic);
+}
+
+#[test]
+fn profiles_created_at_the_same_clock_tick_are_isolated() {
+    let a = MissingProfile::with_nonce(42);
+    let b = MissingProfile::with_nonce(42);
+    assert_ne!(a.0, b.0);
+    assert!(a.0.is_dir() && b.0.is_dir());
+    assert!(!a.0.join("missing-update.conf").exists());
+    assert!(!b.0.join("missing-update.conf").exists());
 }
 
 #[test]
