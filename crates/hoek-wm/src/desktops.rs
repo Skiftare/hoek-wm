@@ -38,6 +38,10 @@ impl DesktopSnapshot {
     pub fn slot(&self,slot:u8)->Option<DesktopId>{
         valid_slot(slot).ok().and_then(|i|self.ordered.get(i-1).copied())
     }
+    fn verify_slot(&self,slot:u8,target:DesktopId)->Result<(),String>{
+        if self.slot(slot)==Some(target){Ok(())}
+        else{Err("Requested desktop slot changed; stop and inspect Win+Tab.".into())}
+    }
     /// Verify that a single explicit creation appended one GUID without
     /// reordering/deleting any user desktops or switching underneath us.
     fn verify_append(&self,after:&Self,new_id:DesktopId)->Result<(),String>{
@@ -234,7 +238,7 @@ mod native {
         pub fn switch_slot(&self,slot:u8)->Result<DesktopSnapshot,String>{
             let target=self.ensure_slot(slot)?;
             let current=self.snapshot()?;
-            if current.slot(slot)!=Some(target){return Err("Desktop order changed before switch; use Win+Tab".into());}
+            current.verify_slot(slot,target)?;
             if current.active==target{return Ok(current);}
             winvd::switch_desktop(guid(target)).map_err(|e|bridge_err("Switch native desktop",e))?;
             // At most a few read-only confirmations while Windows transitions.
@@ -252,20 +256,23 @@ mod native {
         /// Recheck immediately before the documented move and before the
         /// vetted cross-process desktop bridge fallback. A stale HWND is
         /// never intentionally passed to a move call.
-        pub fn move_to_checked(&self,hwnd:usize,target:DesktopId,still_owned:impl Fn()->bool)->Result<(),String>{
-            let catalog=self.snapshot()?;
-            if !catalog.ordered.contains(&target){return Err("Target Windows desktop no longer exists".into());}
+        pub fn move_to_checked(&self,hwnd:usize,slot:u8,target:DesktopId,still_owned:impl Fn()->bool)->Result<(),String>{
             let source=self.window(hwnd)?;
-            if !source.current_in(&catalog)||!still_owned(){
-                return Err("Selected window is not a verified, currently owned native desktop window".into());
-            }
-            if source.id==target{return Ok(());}
             let h=HWND(hwnd as *mut core::ffi::c_void);
             let target_guid=guid(target);
             let manager=self.doc()?;
-            if self.current_id()?!=catalog.active||self.window(hwnd).ok()!=Some(source)||!still_owned(){
-                return Err("Window selection or active desktop changed before move".into());
-            }
+            // Task View can reorder existing GUIDs between selection and either
+            // move call. Presence in the catalog alone does not prove slot N.
+            let check=||->Result<(),String>{
+                let latest=self.snapshot()?;
+                latest.verify_slot(slot,target)?;
+                if !source.current_in(&latest)||self.window(hwnd)?!=source||!still_owned(){
+                    return Err("Window selection or active desktop changed before move".into());
+                }
+                Ok(())
+            };
+            check()?;
+            if source.id==target{return Ok(());}
             let moved=unsafe{manager.MoveWindowToDesktop(h,&target_guid)};
             if let Err(e)=moved{
                 // The public API can reject moving a foreign-process window.
@@ -273,11 +280,7 @@ mod native {
                 // already version-gated same-user Windows view bridge.
                 // No elevation, no alternate operation for stale/failing RPC.
                 if e.code().0 as u32!=0x80070005{return Err(os_err("Move native desktop window",e));}
-                let latest=self.snapshot()?;
-                if latest.active!=catalog.active||!latest.ordered.contains(&target)||
-                    self.window(hwnd).ok()!=Some(source)||!still_owned(){
-                    return Err("Window ownership or desktop changed before native bridge move".into());
-                }
+                check()?;
                 winvd::move_window_to_desktop(target_guid,&h).map_err(|e|bridge_err("Move selected native desktop window",e))?;
             }
             // Verify destination via the documented API. No automatic revert
@@ -312,6 +315,15 @@ mod tests{
         let b=DesktopSnapshot::validated(ids(&[30,10,20]),DesktopId(20)).unwrap();
         assert_eq!(b.active_index(),3);assert_eq!(b.active,a.active);
         assert_eq!(b.slot(1),Some(DesktopId(30)));assert_eq!(b.slot(0),None);assert_eq!(b.slot(10),None);
+    }
+    #[test]fn moving_to_slot_rechecks_ordinal_not_just_guid_presence(){
+        let before=DesktopSnapshot::validated(ids(&[10,20,30]),DesktopId(10)).unwrap();
+        let target=before.slot(2).unwrap();
+        assert!(before.verify_slot(2,target).is_ok());
+        // Same active desktop and same three GUIDs; only slots 2 and 3 swapped.
+        let reordered=DesktopSnapshot::validated(ids(&[10,30,20]),DesktopId(10)).unwrap();
+        assert!(reordered.ordered.contains(&target));
+        assert!(reordered.verify_slot(2,target).is_err());
     }
     #[test]fn native_count_can_exceed_hotkey_slots(){
         let ordered=(1..=12).map(DesktopId).collect();

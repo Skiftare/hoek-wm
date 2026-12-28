@@ -128,8 +128,9 @@ pub enum JournalProof { Clear, Pending, Unverified }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransactionProof {
     Clear,
-    /// Proven live transaction correlated with this exact maintenance record.
-    Owned(Id),
+    /// OS-verified transaction bound to this exact operation and coordinator
+    /// process instance. A caller-provided operation ID is not evidence.
+    Owned(Lease),
     Unverified,
 }
 
@@ -140,9 +141,9 @@ pub enum InstallProof {
     Absent,
     /// Independently checked registration, context, path and payload bytes.
     Exact(Release),
-    /// Partial payload state proven to belong to the live MSI transaction;
-    /// never acceptable for starting runtime or releasing the interlock.
-    InTransaction(Id),
+    /// Partial payload state independently bound to this coordinator and
+    /// transaction. Not sufficient for startup or interlock release.
+    InTransaction(Lease),
     Unverified,
 }
 
@@ -455,7 +456,7 @@ impl Gate {
         if !verified_post_crash_rollback { owner_live(lease,ev)?; }
         runtime_clear(ev)?;
         journal_clear(ev)?;
-        if ev.transaction != TransactionProof::Owned(lease.id) {
+        if ev.transaction != TransactionProof::Owned(lease) {
             return Err(Block::TransactionNotOwned);
         }
         let op=plan.operation()?;
@@ -471,7 +472,7 @@ impl Gate {
         };
         if entry { return expected_install(ev,plan.old); }
         match ev.installed {
-            InstallProof::InTransaction(id) if id==lease.id=>Ok(()),
+            InstallProof::InTransaction(owner) if owner==lease=>Ok(()),
             InstallProof::Exact(r) if Some(r)==plan.old || Some(r)==plan.new=>Ok(()),
             // Absence is an expected boundary only if part of the validated
             // transaction (fresh install/uninstall); upgrade's intermediate
@@ -549,7 +550,7 @@ mod tests {
     }
     fn executing()->Gate {begin().prepare(evidence()).unwrap().begin_transaction(evidence()).unwrap()}
     fn transaction_evidence()->Evidence {
-        Evidence{transaction:TransactionProof::Owned(lease(9).id),..evidence()}
+        Evidence{transaction:TransactionProof::Owned(lease(9)),..evidence()}
     }
 
     #[test] fn normal_upgrade_and_nested_old_removal() {
@@ -557,7 +558,7 @@ mod tests {
         let ev=transaction_evidence();
         assert_eq!(gate.authorize_msi(MsiStep::OuterEntry(release(2).product),ev),Ok(()));
         assert_eq!(gate.authorize_msi(MsiStep::NestedOldEntry(release(1).product),ev),Ok(()));
-        let partial=Evidence{installed:InstallProof::InTransaction(lease(9).id),..ev};
+        let partial=Evidence{installed:InstallProof::InTransaction(lease(9)),..ev};
         assert_eq!(gate.authorize_msi(MsiStep::OuterAssets(release(2).product),partial),Ok(()));
         assert_eq!(gate.finish(Outcome::Committed,ev),Err(Block::TransactionNotClear));
         let done=Evidence{installed:InstallProof::Exact(release(2)),..evidence()};
@@ -648,16 +649,38 @@ mod tests {
             Err(Block::WrongMsiRole));
         assert_eq!(gate.authorize_msi(MsiStep::OuterEntry(release(1).product),transaction_evidence()),
             Err(Block::WrongMsiRole));
-        let ev=Evidence{transaction:TransactionProof::Owned(lease(8).id),..transaction_evidence()};
+        let ev=Evidence{transaction:TransactionProof::Owned(lease(8)),..transaction_evidence()};
         assert_eq!(gate.authorize_msi(MsiStep::OuterAssets(release(2).product),ev),
             Err(Block::TransactionNotOwned));
         let ev=Evidence{coordinator:CoordinatorProof::Live(lease(8)),..transaction_evidence()};
         assert_eq!(gate.authorize_msi(MsiStep::NestedOldEntry(release(1).product),ev),
             Err(Block::OwnerUnverified));
     }
+    #[test] fn matching_operation_id_never_substitutes_for_transaction_owner_identity() {
+        let gate=executing();
+        let lease=lease(9);
+        let step=MsiStep::OuterAssets(release(2).product);
+        let rollback=MsiStep::OuterRollback(release(2).product);
+        let ev=transaction_evidence();
+        let exited=Evidence{coordinator:CoordinatorProof::Exited(lease),..ev};
+        // Change just one field, including PID reuse within the same session.
+        for owner in [
+            ProcessIdentity{pid:lease.owner.pid+1,..lease.owner},
+            ProcessIdentity{session:lease.owner.session+1,..lease.owner},
+            ProcessIdentity{creation_100ns:lease.owner.creation_100ns+1,..lease.owner},
+        ] {
+            let other=Lease{owner,..lease};
+            for (step,ev) in [(step,ev),(rollback,exited)] {
+                assert_eq!(gate.authorize_msi(step,Evidence{transaction:TransactionProof::Owned(other),..ev}),
+                    Err(Block::TransactionNotOwned));
+                assert_eq!(gate.authorize_msi(step,Evidence{installed:InstallProof::InTransaction(other),..ev}),
+                    Err(Block::InstallUnverified));
+            }
+        }
+    }
     #[test] fn partial_install_needs_transaction_proof_and_not_entry() {
         let gate=executing();
-        let ev=Evidence{installed:InstallProof::InTransaction(lease(9).id),..transaction_evidence()};
+        let ev=Evidence{installed:InstallProof::InTransaction(lease(9)),..transaction_evidence()};
         assert_eq!(gate.authorize_msi(MsiStep::OuterEntry(release(2).product),ev),
             Err(Block::InstallUnverified));
         assert_eq!(gate.authorize_msi(MsiStep::OuterRollback(release(2).product),ev),Ok(()));
@@ -671,7 +694,7 @@ mod tests {
     #[test] fn crashed_owner_allows_verified_rollback_but_never_forward_or_release() {
         let gate=executing();
         let ev=Evidence{coordinator:CoordinatorProof::Exited(lease(9)),
-            installed:InstallProof::InTransaction(lease(9).id),..transaction_evidence()};
+            installed:InstallProof::InTransaction(lease(9)),..transaction_evidence()};
         assert_eq!(gate.authorize_msi(MsiStep::OuterRollback(release(2).product),ev),Ok(()));
         assert_eq!(gate.authorize_msi(MsiStep::OuterAssets(release(2).product),ev),Err(Block::OwnerUnverified));
         assert_eq!(gate.finish(Outcome::RolledBack,ev),Err(Block::OwnerUnverified));

@@ -883,7 +883,7 @@ impl Manager {
             // selected HWND and exact durable owner immediately before COM.
             if target==current||!on_current(&self.desktops,self.current,fg)||os::fg()!=fg{return;}
             let journal=&self.journal;
-            let result=self.desktops.move_to_checked(fg,target,||journal.owns(fg)==Some(true)&&os::fg()==fg);
+            let result=self.desktops.move_to_checked(fg,n,target,||journal.owns(fg)==Some(true)&&os::fg()==fg);
             match result{
                 Ok(())=>{
                     if let Some(w)=self.managed.get_mut(&fg){

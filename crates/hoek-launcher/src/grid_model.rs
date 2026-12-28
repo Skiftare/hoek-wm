@@ -153,6 +153,9 @@ impl GridModel {
     /// no longer visible after filtering or catalog refresh. Returns true only
     /// when the selection changed.
     pub fn select(&mut self, id: &ShortcutId) -> bool {
+        // A native focus notification can confirm a vertical move onto a short row.
+        // Re-selecting that tile must not overwrite the preferred column.
+        if self.selected_id() == Some(id) { return false; }
         let Some((r,c)) = self.rows.iter().enumerate().find_map(|(r,row)| {
             row.cells.iter().position(|i| self.items[*i].id.eq(id)).map(|c| (r,c))
         }) else { return false; };
@@ -387,6 +390,18 @@ mod tests {
         m.navigate(Direction::Home);
         assert_eq!(m.selected_id(),Some(&id("A","A")));
         m.navigate(Direction::End);
+        assert_eq!(m.selected_id(),Some(&id("G","C")));
+    }
+    #[test]
+    fn native_focus_sync_preserves_column_through_a_short_row() {
+        let mut m=GridModel::new(&roots(),vec![app("A","A"),app("B","A"),app("C","A"),app("D","B"),
+            app("E","C"),app("F","C"),app("G","C")],vec![],20,448);
+        assert!(m.select(&id("C","A")));
+        assert!(m.navigate(Direction::Down));
+        // Both the native focus notification and the next arrow key sync the focused tile.
+        assert!(!m.select(&id("D","B")));
+        assert!(!m.select(&id("D","B")));
+        assert!(m.navigate(Direction::Down));
         assert_eq!(m.selected_id(),Some(&id("G","C")));
     }
     #[test]
