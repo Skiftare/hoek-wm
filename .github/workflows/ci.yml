@@ -20,6 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable-x86_64-pc-windows-msvc
+      - name: Parse local source candidate helper (never execute it)
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'scripts/qa-build-source-candidate.ps1'), [ref]$tokens, [ref]$errors)
+          if ($errors.Count -ne 0) { throw ($errors | Out-String) }
       - name: Source validation tests (no installer or native runtime activation)
         shell: pwsh
         run: |

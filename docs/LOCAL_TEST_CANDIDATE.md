@@ -23,70 +23,50 @@ Defender должен быть активен, обновлён и работа�
 До выполнения Cargo, который исполняет build scripts и proc macros,
 проверьте выбранный источник, Cargo.lock, происхождение зависимостей
 (включая закреплённый winvd) и инструментов. См. [DEPENDENCIES.md](DEPENDENCIES.md).
-Если происхождение или среда неоднозначны, сборку не начинайте. Пример
-закрепляет известный checkpoint 0.5.4; для другого кандидата заранее
-выберите его точный полный SHA и проверенный toolchain.
+Если происхождение или среда неоднозначны, сборку не начинайте. Используйте
+PowerShell 7.2+ и свежий checkout именно того коммита, который уже содержит
+новый helper и прошёл проверку исходников. SHA ниже вводит оператор, а не
+скрипт; это не автоматическое заключение о безопасности.
+
+Последняя исходная контрольная точка перед helper:
+`c6c4ade529942de4085b6ca08ce3de02a345942e` (0.5.5,
+[CI 52227868474](https://github.com/Skiftare/hoek-wm/actions/runs/52227868474):
+423 Linux / 458 Windows тестов). В этом SHA самого helper ещё нет:
+не используйте его в команде ниже. Выберите более новый точный
+проверенный commit, содержащий helper.
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$commit = 'daa9a7e876f24fb6a0779855203d632fc7c814cf'
-$toolchain = '1.100.1-x86_64-pc-windows-msvc'
-$target = 'x86_64-pc-windows-msvc'
+$commit = Read-Host 'Полный SHA проверенного commit (40 hex)'
+if ($commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Full commit SHA required' }
 $repo = Join-Path (Get-Location) "hoek-source-$($commit.Substring(0,12))"
-$evidence = "$repo-evidence"
-if ((Test-Path -LiteralPath $repo) -or (Test-Path -LiteralPath $evidence)) {
-    throw 'Use an empty local lab location'
-}
+if (Test-Path -LiteralPath $repo) { throw 'Use a new local checkout' }
 git clone --no-checkout https://github.com/Skiftare/hoek-wm.git $repo
 if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
 Set-Location $repo
 git checkout --detach $commit
 if ($LASTEXITCODE -ne 0) { throw 'checkout failed' }
-if ((git rev-parse HEAD).Trim() -ne $commit -or @(git status --porcelain).Count -ne 0) {
-    throw 'Source identity mismatch or modified worktree'
-}
 
-# Separate trusted toolchain setup before compiling; no release secrets.
-# If missing, install via official rustup: rustup toolchain install $toolchain --profile minimal
-rustc "+$toolchain" -vV
-if ($LASTEXITCODE -ne 0) { throw 'Required Rust toolchain is unavailable' }
-python scripts/check-source-only.py
-if ($LASTEXITCODE -ne 0) { throw 'Source-only gate verification failed' }
-
-New-Item -ItemType Directory -Path $evidence | Out-Null
-"UNREVIEWED - NOT FOR EXECUTION; $commit" | Set-Content "$evidence/status.txt"
-git rev-parse HEAD | Set-Content "$evidence/source-commit.txt"
-(Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash |
-    Set-Content "$evidence/Cargo.lock.sha256.txt"
-rustc "+$toolchain" -vV | Out-File "$evidence/rustc.txt"
-cargo "+$toolchain" --version | Out-File "$evidence/cargo.txt"
-
-# Local raw build only. No package scripts, no activation, no CI upload.
-$build = Join-Path $repo 'target'
-cargo "+$toolchain" build --workspace --locked --release --bins --target $target --target-dir $build
-if ($LASTEXITCODE -ne 0) { throw 'Build failed; no candidate' }
-if (@(git status --porcelain).Count -ne 0) { throw 'Worktree changed during build' }
-
-$out = Join-Path $build "$target/release"
-$expected = @('hoek-launcher.exe','hoek-panel.exe','hoek-session.exe',
-    'hoek-update.exe','hoek-wm.exe')
-$exes = @(Get-ChildItem -LiteralPath $out -File -Filter '*.exe' | Sort-Object Name)
-if ($exes.Count -ne $expected.Count -or
-    @(Compare-Object $expected @($exes | ForEach-Object Name)).Count -ne 0) {
-    throw 'Unexpected executable inventory'
-}
-$exes | ForEach-Object {
-    [PSCustomObject]@{
-        Name = $_.Name
-        Bytes = $_.Length
-        SHA256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
-    }
-} | Export-Csv "$evidence/payload.csv" -NoTypeInformation
-Get-Content "$evidence/payload.csv"
+# Если проверенный toolchain ещё не установлен через официальный rustup:
+# rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+.\scripts\qa-build-source-candidate.ps1 -DisposableVm -ReviewedSourceCommit $commit
 ```
 
-Команда компиляции не запускает Hoek. Пять EXE находятся рядом в Cargo
-`target/x86_64-pc-windows-msvc/release` (не переносите их в Program Files).
+[Helper](../scripts/qa-build-source-candidate.ps1) проверяет текущий commit,
+чистую рабочую копию, активный Defender, MSVC toolchain и source-only gate,
+собирает только пять штатных EXE и записывает локальный build log и SHA-256.
+`-DisposableVm` и `-ReviewedSourceCommit` — заявления оператора; helper не
+доказывает изоляцию VM, доверие к инструментам, проверку зависимостей или
+отсутствие исключений. Он не запускает Hoek, не упаковывает, не сканирует и
+не загружает файлы наружу. При ошибке сохраните диагностические файлы; не
+обходите проверки. Успех означает только наличие **непроверенного** кандидата.
+
+```powershell
+$evidence = "$repo-evidence"
+$out = Join-Path $evidence 'target/x86_64-pc-windows-msvc/release'
+Get-Content -LiteralPath "$evidence/status.txt"
+Get-Content -LiteralPath "$evidence/payload.csv"
+```
+
 Не копируйте состав `dist` старых релизов. Сохраните журнал компиляции вместе с
 CSV, зафиксируйте MSVC/SDK и точный Windows build/UBR. Если в выходе
 обнаружены неожиданные исполняемые файлы, DLL или другие runtime-компоненты,
@@ -140,6 +120,10 @@ Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled,
 desktop build согласно [NATIVE_DESKTOPS.md](NATIVE_DESKTOPS.md).
 Начните со Stock-профиля, штатной панели и обоев. Откройте только тестовые
 окна A/B из [DAILY_DRIVER_ACCEPTANCE.md](DAILY_DRIVER_ACCEPTANCE.md).
+В Hyper-V используйте Basic session VMConnect: Enhanced Session работает
+через RDP и не равнозначен обычному локальному рабочему столу. Для отдельной
+двухмониторной VM в VirtualBox предварительно убедитесь в настройках
+дисплея самой Windows, что гостю доступны два разных расширенных экрана.
 Никакого автозапуска. Создайте новый локальный файл конфигурации в
 лабораторном каталоге (не настоящий пользовательский config):
 
@@ -181,10 +165,14 @@ native desktop, это BLOCKED: не удаляйте записи, не обх�
 журнал и остановите эксперимент. Проверяйте реальные постусловия, а не
 только exit code. Зафиксируйте PASS/FAIL/BLOCKED/NOT RUN по каждому сценарию.
 
-После первого безопасного результата отдельно проверьте хаб
-`hoek-launcher.exe --hub` в той же изолированной VM; само открытие хаба
-не активирует Hoek. Для панели, дополнительных мониторов, альтернативного
-профиля и замены taskbar нужны отдельные контрольные сценарии и
-допуск согласно [DAILY_DRIVER_ACCEPTANCE.md](DAILY_DRIVER_ACCEPTANCE.md),
-а не автоматическое включение. Даже успешный тест не сертифицирует
+Сначала зафиксируйте полное восстановление после Stock Deactivate.
+Только затем отдельным ручным прогоном включите `panel.enabled = true`
+при сохранении Stock, штатной taskbar (`replace_taskbar = false`) и обоев.
+Сверьте work area до/после панели, включая её удаление после Deactivate.
+После успешного восстановления отдельно проверьте хаб
+`hoek-launcher.exe --hub`; само открытие хаба не активирует Hoek.
+Для дополнительных мониторов, альтернативного профиля и замены taskbar
+нужны отдельные контрольные сценарии и допуск согласно
+[DAILY_DRIVER_ACCEPTANCE.md](DAILY_DRIVER_ACCEPTANCE.md), а не автоматическое
+включение. Даже успешный тест не сертифицирует
 установку, обновление, uninstall или использование на рабочем компьютере.
